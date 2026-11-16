@@ -1,20 +1,21 @@
 # 无 reference 的 carry-table student play
 
 从 `imports/SONIC` 目录使用 Isaac Lab Python 环境运行。使用
-`robocasa_carry_table` 训练出的 **87 维 privileged 输入** checkpoint，入口仍为
-`gear_sonic/eval_agent_trl.py`。下面保留 book 新场景、8 环境和视频录制：
+`robocasa_carry_table` 训练出的 **79 维 privileged 输入** checkpoint，入口仍为
+`gear_sonic/eval_agent_trl.py`。下面使用 slowturn 场景、32 环境和视频录制：
 
 ```bash
 python gear_sonic/eval_agent_trl.py \
-  +checkpoint=/home/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1016robocasa_carry_table-20261016_153147/last.pt \
-  +headless=True ++num_envs=8 +run_once=True \
+  +checkpoint=/home/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1104robocasa_carry_table-20261104_134734/model_step_006000.pt \
+  +headless=True ++num_envs=32 +run_once=True \
+  '++manager_env.config.table_edge=-Y' \
   ++manager_env.config.episode_length_s=30 \
   reference_free.enabled=True \
   reference_free.terminate_on_success=False \
-  reference_free.dataset_dir=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_place_left_right \
+  reference_free.dataset_dir=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release \
   reference_free.initial_pose_file=/home/GRAIL/imports/SONIC/models/init_g1_state/pickup_table__alcohol_1__000_first_frame.pkl \
   ++manager_env.config.render_results=True \
-  ++manager_env.config.save_rendering_dir=/home/GRAIL/outputs/1016robocasa_carry_table-reference-free-book \
+  ++manager_env.config.save_rendering_dir=/home/GRAIL/outputs/1104robocasa_carry_table-6000-reference-free \
   '~manager_env/recorders=empty' '+manager_env/recorders=render'
 ```
 
@@ -22,6 +23,12 @@ python gear_sonic/eval_agent_trl.py \
 tracking 终止条件。场景目录只需配对的 `object_usd/`、`bps/`、`meta/` 和
 `objects/`；物体轨迹文件仅用于提取首帧位置和方向。运行时不加载机器人参考轨迹，
 也不读取 teacher 数据、预存 sparse 标签或服务器。
+
+桌边观测与训练一致，固定使用桌面局部 `-Y` 边，并在当前 pelvis 和手部坐标系中
+编码同一条无限直线，不随机器人位置切换最近桌边。常规 play 和 no-ref play
+共用 `base_eval.yaml`，其中直接设置 `manager_env.config.table_edge=-Y`，
+并让 `table_edge_line_b.params.table_edge` 引用该值。后续更换为新版训练配置的
+checkpoint 时沿用此设置，无需修改推理代码。
 
 ## 双目标与指令
 
@@ -36,7 +43,7 @@ tracking 终止条件。场景目录只需配对的 `object_usd/`、`bps/`、`me
   转向角速度为 1.0 rad/s，转向时航向速度由 -0.15 m/s 线性增加到 0.4 m/s，
   即先小幅后退再前进；直行速度为 0.4 m/s。
 
-首次确认物理拾起后等待 1 秒，开始播放预先生成的 **25 Hz** 序列：
+首次确认物理拾起后等待 2 秒，开始播放预先生成的 **25 Hz** 序列：
 
 | 阶段 | 指令 |
 | --- | --- |
@@ -66,8 +73,8 @@ dyaw 由 0.287 rad 降为 0.226 rad；主转身时长中位数由 1.84 s 调整�
 
 ## 模型与结果
 
-观测保持 checkpoint 的顺序：48 维状态 + release 18 + carry 18 + sparse 2 +
-drop 1，共 87 维；动作仍为 64 维 latent + 2 维手部动作。两组目标复用训练的
+观测保持 checkpoint 的顺序：41 维状态（含 pelvis/手部桌边直线 12 维）+
+release 18 + carry 18 + sparse 2，共 79 维；动作仍为 64 维 latent + 2 维手部动作。两组目标复用训练的
 观测函数，每次根据当前 pelvis、手部位姿计算相对位置和 6D 旋转。
 机器人 root 的 xyzw 转为 wxyz；物体和桌子的 wxyz 沿用训练约定。
 机器人保留初始 roll/pitch 并面向桌子。机器人和物体 reset 高度补偿沿用 checkpoint，
@@ -99,4 +106,4 @@ python -m unittest discover -s tests -p test_reference_free_plan.py
 
 对照训练端 `generate_sparse_commands` 检查左右转和直行的标签一致性、
 后退/前进曲线、目标几何及 32 个采样计划，不执行真实物理仿真。
-完整 8 环境视频与物理效果仍需在安装了 Isaac Lab 的环境中运行上面的 play 命令验证。
+完整 32 环境视频与物理效果仍需在安装了 Isaac Lab 的环境中运行上面的 play 命令验证。

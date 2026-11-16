@@ -508,7 +508,6 @@ def object_pos_deviation(
     env: ManagerBasedRLEnv,
     command_name: str,
     threshold: float = 0.2,
-    disable_after_release: bool = False,
     place_generated_threshold: float | None = None,
 ) -> torch.Tensor:
     """Terminate if object position deviates from reference by more than threshold.
@@ -539,10 +538,7 @@ def object_pos_deviation(
         threshold = torch.where(
             command.is_place_generated_phase(), place_generated_threshold, threshold
         )
-    exceeded = pos_error > threshold
-    if disable_after_release:
-        exceeded &= ~command.is_release_phase()
-    return exceeded
+    return pos_error > threshold
 
 
 def object_z_pos_deviation(

@@ -96,12 +96,11 @@ class ObjectGoalRecorderCfg(manager_term_cfg.RecorderTermCfg):
 
 
 class ObjectPositionSuccessRecorder(recorder_manager.RecorderTerm):
-    """Record target arrival and optionally confirmed physical release separately."""
+    """Record whether an episode reaches the final object goal radius."""
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         self.succeeded = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
-        self.release_succeeded = torch.zeros_like(self.succeeded)
 
     def record_post_step(self):
         command = self._env.command_manager.get_term(self.cfg.command_name)
@@ -110,30 +109,12 @@ class ObjectPositionSuccessRecorder(recorder_manager.RecorderTerm):
         pos_error = torch.norm(ref_object_pos - current_object_pos, dim=-1)
 
         # Called before automatic resets, including on the episode's terminal step.
-        in_goal = pos_error < self.cfg.threshold
-        if self.cfg.track_release_success:
-            # Arrival requires carrying the object to the final target before release.
-            self.succeeded |= (
-                in_goal & command.is_place_generated_phase()
-                & ~command.is_release_phase() & command.sparse_command_state.carrying
-            )
-            # Check proximity at confirmed release too: arrival followed by a drop
-            # elsewhere must not count, nor may an early drop or continued grasp.
-            self.release_succeeded |= (
-                self.succeeded & in_goal & command.is_physically_released()
-            )
-            completed = self._env.reset_buf
-            self._env.extras["object_carry_arrival_success"] = self.succeeded[completed].float()
-            self._env.extras["object_release_success"] = self.release_succeeded[completed].float()
-        else:
-            self.succeeded |= in_goal
-        # Keep the existing position metric as an alias for arrival.
+        self.succeeded |= pos_error < self.cfg.threshold
         self._env.extras["object_position_success"] = self.succeeded[self._env.reset_buf].float()
         return None, None
 
     def reset(self, env_ids=None):
         self.succeeded[slice(None) if env_ids is None else env_ids] = False
-        self.release_succeeded[slice(None) if env_ids is None else env_ids] = False
 
 
 @configclass
@@ -141,7 +122,6 @@ class ObjectPositionSuccessRecorderCfg(manager_term_cfg.RecorderTermCfg):
     class_type = ObjectPositionSuccessRecorder
     command_name: str = "motion"
     threshold: float = 0.1
-    track_release_success: bool = False
 
 
 class RenderEnvsRecorderTerm(recorder_manager.RecorderTerm):
@@ -166,9 +146,29 @@ class RenderEnvsRecorderTerm(recorder_manager.RecorderTerm):
         self.first_render = True
         self._fixed_eye = None
         self._fixed_target = None
+        self.value_overlay = None
+
+    def enable_value_overlay(self, value_model, gamma, lam):
+        """Enable raw GAE subtitles for reference-based evaluation only."""
+        self.value_overlay = (value_model, gamma, lam)
+        self.value_steps = []
+        self.value_frame_steps = []
+
+    @torch.no_grad()
+    def _evaluate_value(self):
+        obs = self.env.wrapper.process_raw_obs(self.env.obs_buf, flatten_dict_obs=True)
+        return self.value_overlay[0].evaluate(obs_dict=obs).reshape(self.env.num_envs, -1).cpu().clone()
+
+    def record_pre_step(self):
+        if self.value_overlay is not None:
+            # Capture s_t together with V(s_t), before the action and any automatic reset.
+            self._step_value = self._evaluate_value()
+            self._record_frame()
+        return None, None
 
     def _initialize_writers(self):
         """Initialize video writers for each environment."""
+        self._writers_closed = False
         logger.info(f"Saving rendering to {self.save_dir}")
         # Get configuration parameters with defaults
         self.group_camera = self.env.wrapper.config.get("group_camera", False)
@@ -191,7 +191,20 @@ class RenderEnvsRecorderTerm(recorder_manager.RecorderTerm):
             self.video_writers.append(writer)
 
     def record_post_step(self) -> tuple[str | None, torch.Tensor | dict | None]:
-        """Record video frames after each step with frame skipping and text overlay support."""
+        if self.value_overlay is not None:
+            gamma = self.value_overlay[1]
+            reward = self.env.reward_buf.reshape(self.env.num_envs, -1).cpu().clone()
+            timeout = self.env.termination_manager.time_outs.cpu().reshape(-1, 1)
+            # Match PPO's timeout bootstrapping, then stop GAE at every reset.
+            reward = reward + gamma * timeout * self._step_value
+            self.value_steps.append((
+                self._step_value, reward, self.env.reset_buf.cpu().reshape(-1, 1).clone(),
+            ))
+            return None, None
+        return self._record_frame()
+
+    def _record_frame(self) -> tuple[str | None, torch.Tensor | dict | None]:
+        """Capture video frames with frame skipping and text overlay support."""
         if len(self.video_writers) == 0:
             self._initialize_writers()
 
@@ -247,6 +260,8 @@ class RenderEnvsRecorderTerm(recorder_manager.RecorderTerm):
 
         # Process each environment, loop over the video writers
         if self.frame_id >= 1:
+            if self.value_overlay is not None:
+                self.value_frame_steps.append(len(self.value_steps))
             loop = (
                 tqdm(range(self.max_render_envs))
                 if self.first_render
@@ -274,6 +289,47 @@ class RenderEnvsRecorderTerm(recorder_manager.RecorderTerm):
         self.frame_id += 1
         return "record_post_step", torch.ones(self.env.num_envs, 1, device=self.env.device)
 
+    def _add_value_overlay(self):
+        """Compute full-rollout GAE, then burn values into the sampled video frames."""
+        if not self.value_steps or not self.value_frame_steps:
+            return
+        logger.info("Adding critic/GAE subtitles to recorded videos")
+        _, gamma, lam = self.value_overlay
+        next_value = self._evaluate_value()
+        advantage = torch.zeros_like(next_value)
+        advantages = [None] * len(self.value_steps)
+        for step in reversed(range(len(self.value_steps))):
+            value, reward, done = self.value_steps[step]
+            alive = (~done.bool()).float()
+            delta = reward + gamma * alive * next_value - value
+            advantage = delta + gamma * lam * alive * advantage
+            advantages[step] = advantage
+            next_value = value
+
+        for i in range(self.max_render_envs):
+            path = f"{self.save_dir}/{self.start_idx+i:06d}.mp4"
+            temporary = path.replace(".mp4", ".values.mp4")
+            with imageio.get_reader(path) as reader, imageio.get_writer(
+                temporary, fps=reader.get_meta_data()["fps"], codec="libx264",
+                quality=self.cfg.video_quality, pixelformat="yuv420p",
+            ) as writer:
+                for frame, step in zip(reader, self.value_frame_steps):
+                    height, width = frame.shape[:2]
+                    cv2.rectangle(frame, (0, height - 56), (width, height), (0, 0, 0), -1)
+                    for row, (label, values) in enumerate((
+                        ("Critic V", self.value_steps[step][0]), ("Advantage GAE", advantages[step]),
+                    )):
+                        text = f"{label} (env {i}): " + ", ".join(f"{v:.4f}" for v in values[i])
+                        scale = min(0.55, (width - 20) / cv2.getTextSize(
+                            text, cv2.FONT_HERSHEY_SIMPLEX, 1, 1,
+                        )[0][0])
+                        cv2.putText(frame, text, (10, height - 34 + row * 24),
+                                    cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 1, cv2.LINE_AA)
+                    writer.append_data(frame)
+            os.replace(temporary, path)
+        self.value_steps.clear()
+        self.value_frame_steps.clear()
+
     def close_writers(self):
         """Explicitly close all video writers."""
         if not self._writers_closed:
@@ -285,6 +341,8 @@ class RenderEnvsRecorderTerm(recorder_manager.RecorderTerm):
                     logger.info(f"Error closing video writer {i}: {e}")
             self.video_writers.clear()
             self._writers_closed = True
+            if self.value_overlay is not None:
+                self._add_value_overlay()
             self.frame_id = 0
             self.first_render = True
             self._fixed_eye = None

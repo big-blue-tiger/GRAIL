@@ -870,6 +870,16 @@ def main(override_config: omegaconf.OmegaConf):
         model.policy.load_state_dict(state_dict)
         logger.info("Successfully loaded policy state dict")
 
+    render_recorder = _manager_env(env).recorder_manager._terms.get("render_envs")
+    if render_recorder is not None:
+        if model.value_model is not None and checkpoint.get("value_state_dict") is not None:
+            model.value_model.load_state_dict(checkpoint["value_state_dict"])
+            render_recorder.enable_value_overlay(
+                model.value_model.eval(), config.algo.config.gamma, config.algo.config.lam
+            )
+        else:
+            logger.warning("No trained critic in checkpoint; skipping critic/GAE video subtitles")
+
     state.global_step = checkpoint["state"].global_step
 
     schedule_wrapper = easydict.EasyDict(env=env, model=model)
@@ -1364,6 +1374,8 @@ def main(override_config: omegaconf.OmegaConf):
 
                 for obs_key in obs_dict.keys():  # noqa: SIM118
                     obs_dict[obs_key] = obs_dict[obs_key].to(device)
+
+    env.end_render_results()
 
     if teacher_rollout_dir:
         _manager_env(env).recorder_manager._terms["teacher_rollout"].close_writers()

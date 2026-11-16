@@ -13,7 +13,6 @@ from isaaclab.utils.math import (
 )
 
 from gear_sonic.envs.env_utils.joint_utils import get_body_joint_indices, get_hand_joint_indices
-from gear_sonic.envs.manager_env.mdp.observations import target_object_poses_6d  # compatibility re-export
 from gear_sonic.envs.wrapper.manager_env_wrapper import ManagerEnvWrapper
 from gear_sonic.utils.reference_free_plan import (
     CarryPlannerConfig, PLAN_FPS, sample_carry_plan, table_outward_normal,
@@ -120,7 +119,7 @@ class ReferenceFreeCommand(CommandTerm):
         return self.carry_pos_w, self.carry_quat_w
 
     def get_sparse_policy_commands(self):
-        return self.task.read()
+        return self.task.read(self.robot_anchor_pos_w)
 
     def is_place_generated_phase(self):
         """Use sparse playback's first step as the online generated-phase boundary."""
@@ -190,7 +189,7 @@ class ReferenceFreeCommand(CommandTerm):
                 plans.append(plan)
             self.task.reset(env_ids, plans)
             for attribute, field in (
-                ("goal_pos_w", "release_position"), ("goal_quat_w", "release_quaternion"),
+                ("goal_pos_w", "final_position"), ("goal_quat_w", "final_quaternion"),
                 ("carry_pos_w", "carry_position"), ("carry_quat_w", "carry_quaternion"),
             ):
                 getattr(self, attribute)[env_ids] = torch.as_tensor(
@@ -318,7 +317,8 @@ class ReferenceFreeResultRecorder(RecorderTerm):
                         "straight_length": plan.straight_length,
                         "turn_end_seconds": plan.turn_end_frame / PLAN_FPS,
                         "walk_end_seconds": plan.walk_end_frame / PLAN_FPS,
-                        "drop_start_seconds": plan.release_start_frame / PLAN_FPS,
+                        "hold_end_seconds": plan.hold_end_frame / PLAN_FPS,
+                        "base_goal_xy": plan.base_goal_xy.tolist(),
                     },
                 })
             command.results.append(result)

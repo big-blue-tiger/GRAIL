@@ -180,6 +180,7 @@ class StudentPrivilegedCfg(ObsGroup):
 
     object_bps = None
     table_corners_b = None
+    table_edge_line_b = None
     object_pos_b = None
     object_ori_b_6d = None
     hand_object_transform_6d = None
@@ -188,7 +189,6 @@ class StudentPrivilegedCfg(ObsGroup):
     target_object_poses_6d = None
     target_object_carry_poses_6d = None
     sparse_target_root_trajectory_command_contact_aware = None
-    drop_button = None
 
 
 @configclass
@@ -1113,19 +1113,35 @@ def object_pos_b(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:
     return pos_b.view(env.num_envs, -1)  # (num_envs, 3)
 
 
-def object_bps(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:
+def object_bps(
+    env: ManagerBasedEnv,
+    command_name: str,
+    noise_range: tuple[float, float] = (0.0, 0.0),
+) -> torch.Tensor:
     """BPS (Basis Point Set) shape encoding for the current object per environment.
 
     Provides a compact fixed-dimensional representation of object geometry.
     Precomputed offline (see scripts/motion/compute_bps.py) and looked up
     by motion key at load time. Static within an episode.
 
+    Optional noise is sampled once per environment and kept across resets.
+    Evaluation and callers using the default range receive clean BPS.
+
     Returns:
         torch.Tensor: BPS encoding, shape (num_envs, d) where d = num_basis points.
             Returns zeros if no BPS file was loaded.
     """
     command: commands.TrackingCommand = env.command_manager.get_term(command_name)
-    return command.object_bps
+    bps = command.object_bps
+    if tuple(noise_range) == (0.0, 0.0) or getattr(command, "is_evaluating", False):
+        return bps
+
+    noise = getattr(command, "_bps_observation_noise", None)
+    if noise is None or noise.shape != bps.shape:
+        noise = torch.empty_like(bps).uniform_(*noise_range)
+        command._bps_observation_noise = noise
+    # Preserve zero rows used by the motion library for missing BPS files.
+    return torch.where(bps.ne(0).any(dim=-1, keepdim=True), (bps + noise).clamp_min(0.0), bps)
 
 
 def object_ori_b(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:
@@ -1534,6 +1550,82 @@ def table_corners_b(
         (corners_w - pelvis_pos_w[:, None, :]).reshape(-1, 3),
     )
     return _mask_observation_by_place_phase(corners_b.reshape(env.num_envs, 12), command, phase)
+
+
+def table_edge_line_b(
+    env: ManagerBasedEnv,
+    command_name: str,
+    table_size: tuple[float, float, float],
+    table_edge: str,
+    phase: str | None = None,
+    asset_cfg: SceneEntityCfg | None = None,
+) -> torch.Tensor:
+    """Configured table-top edge as an infinite 3D line in live pelvis/hand frames.
+
+    With the hand transformer ``asset_cfg``, return ``[p_B, d_B, p_H, d_H]``
+    (12D). Each ``p`` is the closest point on the line to that frame's origin,
+    and ``d`` is its unit tangent. Thus ``p.dot(d) == 0`` in each frame and the
+    line is ``p + s*d``. Reproject after changing frames: transforming ``p_B``
+    alone does not generally give the hand's closest point. No endpoint, table
+    length, or arbitrary position along the edge enters the encoding.
+
+    Use the fixed table-local ``table_edge`` from the scene configuration and
+    express that same edge in both frames, without a nearest-edge search.
+    The hand frame matches the goal and hand/object observations.
+    Omitting ``asset_cfg`` retains the legacy pelvis-only 6D observation.
+
+    ``table_edge`` is one of ``-Y``, ``+X``, ``+Y``, ``-X``. Tangents follow
+    the counterclockwise tabletop boundary viewed from local +Z, removing the
+    arbitrary direction sign. Robot motion never changes the selected edge.
+    ``table_size`` is [width, depth, thickness]. Phase gating matches corners.
+    """
+    edge_geometry = {
+        "-Y": ((0.0, -0.5, 0.5), (1.0, 0.0, 0.0)),
+        "+X": ((0.5, 0.0, 0.5), (0.0, 1.0, 0.0)),
+        "+Y": ((0.0, 0.5, 0.5), (-1.0, 0.0, 0.0)),
+        "-X": ((-0.5, 0.0, 0.5), (0.0, -1.0, 0.0)),
+    }
+    if table_edge not in edge_geometry:
+        raise ValueError(f"table_edge must be one of {tuple(edge_geometry)}, got {table_edge!r}")
+    command: commands.TrackingCommand = env.command_manager.get_term(command_name)
+    if "table" not in env.scene.rigid_objects:
+        return torch.zeros(env.num_envs, 12 if asset_cfg is not None else 6, device=env.device)
+
+    table = env.scene["table"]
+    table_pos_w = table.data.root_pos_w
+    table_quat_w = table.data.root_quat_w
+    size = torch.as_tensor(table_size, device=env.device, dtype=table_pos_w.dtype)
+    if size.numel() != 3:
+        raise ValueError(f"table_size must contain [width, depth, thickness], got {table_size}")
+    midpoint_scale, tangent = edge_geometry[table_edge]
+    midpoint_t = (size.reshape(3) * table_pos_w.new_tensor(midpoint_scale)).expand(env.num_envs, -1)
+    direction_t = table_pos_w.new_tensor(tangent).expand(env.num_envs, -1)
+
+    pelvis_pos_w = command.robot.data.body_pos_w[:, command.robot_anchor_body_index]
+    pelvis_quat_w = command.robot.data.body_quat_w[:, command.robot_anchor_body_index]
+    pelvis_t = quat_apply_inverse(table_quat_w, pelvis_pos_w - table_pos_w)
+    frames = [(pelvis_t, pelvis_quat_w)]
+    if asset_cfg is not None:
+        transformer = env.scene[asset_cfg.name]
+        hand_pos_in_obj, hand_quat_in_obj = _get_hand_pose_in_object_frame(transformer)
+        hand_pos_w = transformer.data.source_pos_w + quat_apply(
+            transformer.data.source_quat_w, hand_pos_in_obj
+        )
+        hand_quat_w = quat_mul(transformer.data.source_quat_w, hand_quat_in_obj)
+        hand_t = quat_apply_inverse(table_quat_w, hand_pos_w - table_pos_w)
+        frames.append((hand_t, hand_quat_w))
+
+    line_poses = []
+    for origin_t, quat_w in frames:
+        # Reproject onto the unbounded line for each observation-frame origin.
+        line_along = ((origin_t - midpoint_t) * direction_t).sum(dim=-1, keepdim=True)
+        closest_delta_t = midpoint_t + line_along * direction_t - origin_t
+        table_to_frame = quat_mul(quat_inv(quat_w), table_quat_w)
+        line_poses.extend(
+            (quat_apply(table_to_frame, closest_delta_t), quat_apply(table_to_frame, direction_t))
+        )
+    observation = torch.cat(line_poses, dim=-1)
+    return _mask_observation_by_place_phase(observation, command, phase)
 
 
 def table_ori_b(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:
@@ -3056,6 +3148,7 @@ def target_object_poses_6d(
     asset_cfg: SceneEntityCfg,
     goal_type: str = "release",
     phase: str | None = None,
+    max_object_distance_xy: float | None = None,
 ) -> torch.Tensor:
     """Metadata object goal in live pelvis and hand frames (9D each).
 
@@ -3064,6 +3157,8 @@ def target_object_poses_6d(
     only the metadata world pose stays fixed. The rotation layout matches the
     live object terms, with 3D position followed by 6D rotation in each frame.
     If ``phase`` is set, zero all 18 values outside that generation phase.
+    If ``max_object_distance_xy`` is set, also require the live robot base and
+    active object XY distance to be strictly below that threshold in meters.
     """
     command: commands.TrackingCommand = env.command_manager.get_term(command_name)
     if goal_type == "release":
@@ -3089,30 +3184,22 @@ def target_object_poses_6d(
         pos, quat = subtract_frame_transforms(pos_w, quat_w, target_pos_w, target_quat_w)
         rot_6d = matrix_from_quat(quat)[..., :2].reshape(env.num_envs, 6)
         poses.extend((pos, rot_6d))
-    return _mask_observation_by_place_phase(torch.cat(poses, dim=-1), command, phase)
+    observation = _mask_observation_by_place_phase(torch.cat(poses, dim=-1), command, phase)
+    if max_object_distance_xy is not None:
+        object_pos_w = utils.get_active_object(env).data.root_pos_w
+        distance_xy = torch.linalg.vector_norm(robot.root_pos_w[:, :2] - object_pos_w[:, :2], dim=-1)
+        visible = distance_xy < max_object_distance_xy
+        observation = observation.masked_fill(~visible.unsqueeze(-1), 0.0)
+    return observation
 
 
 def sparse_target_root_trajectory_command_contact_aware(env: ManagerBasedEnv, command_name: str):
-    """Observe carry displacements only while physical hand contact permits carrying.
+    """Observe dx/dyaw displacements in meters/radians after physical pickup.
 
-    Return float32 [N,2] reference-heading-frame dx and turn-stage total dyaw commands in
-    meters/radians. Gate to zero before confirmed pickup, while hand
-    contact is absent or when the drop button is at least 0.5. Reading this
-    observation does not update pickup/release counters or normalize by time.
+    Contact gating is read-only; commands are never divided by the control dt.
     """
     command = env.command_manager.get_term(command_name)
-    x_yaw, drop = command.get_sparse_policy_commands()
-    return command.sparse_command_state.command(x_yaw, drop)
-
-
-def drop_button(env: ManagerBasedEnv, command_name: str):
-    """Observe the current offline reference release request as float32 [N,1].
-
-    Read the same absolute motion frame as the robot trajectory. Labels are
-    zero before the annotated release boundary and one from that boundary
-    onward; the button expresses a request, not measured physical release.
-    """
-    return env.command_manager.get_term(command_name).get_sparse_policy_commands()[1]
+    return command.sparse_command_state.command(command.get_sparse_policy_commands())
 
 
 def get_finger_tips_contact_force(env: ManagerBasedEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:

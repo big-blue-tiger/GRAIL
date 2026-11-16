@@ -1,7 +1,7 @@
 """Small, reference-independent carry plans calibrated on teacher rollouts.
 
 Only NumPy is required. The virtual root path is discarded after extracting
-25 Hz sparse commands and the two fixed object goals.
+25 Hz yaw commands and fixed object/base goals.
 """
 
 from dataclasses import dataclass
@@ -19,7 +19,7 @@ class CarryPlannerConfig:
     turn_start_speed: float = -0.15  # Signed speed at the start of the turn.
     turn_forward_speed: float = 0.4  # Ramp endpoint; also matches walk_speed.
     walk_speed: float = 0.4
-    pickup_settle_s: float = 1.0
+    pickup_settle_s: float = 2.0
     hold_s: float = 1.2
 
     def __post_init__(self):
@@ -43,20 +43,20 @@ class CarryPlannerConfig:
 
 PLAN_FPS = 25
 CARRY_OFFSET = np.array([0.39, -0.09])
-RELEASE_OFFSET = np.array([0.33, -0.11])
+FINAL_OFFSET = np.array([0.33, -0.11])
 
 
 @dataclass(frozen=True)
 class CarryPlan:
     carry_position: np.ndarray
     carry_quaternion: np.ndarray
-    release_position: np.ndarray
-    release_quaternion: np.ndarray
+    final_position: np.ndarray
+    final_quaternion: np.ndarray
     sparse: np.ndarray
-    drop: np.ndarray
+    base_goal_xy: np.ndarray
     turn_end_frame: int
     walk_end_frame: int
-    release_start_frame: int
+    hold_end_frame: int
     turn_angle: float
     straight_length: float
 
@@ -88,17 +88,13 @@ def table_outward_normal(table_quaternion, table_size, robot_offset):
 
 
 def _root_path(initial_yaw, angle, length, config):
-    """Return planar positions/headings through hold and the first release frame."""
+    """Return planar positions and phase boundaries through the final hold frame."""
     nturn = max(1, round(abs(angle) / config.angular_speed * PLAN_FPS)) if angle else 0
     nwalk = max(1, round(length / config.walk_speed * PLAN_FPS))
     walk_end = nturn + nwalk
-    release = walk_end + max(1, round(config.hold_s * PLAN_FPS))
-    times = np.arange(release + 1) / PLAN_FPS
-    yaw = np.full(len(times), initial_yaw + angle)
-    positions = np.zeros((len(times), 2))
+    hold_end = walk_end + max(1, round(config.hold_s * PLAN_FPS))
+    positions = np.zeros((hold_end + 1, 2))
     if nturn:
-        omega = angle / (nturn / PLAN_FPS)
-        turning_yaw = initial_yaw + omega * np.minimum(times, nturn / PLAN_FPS)
         # Rollouts step back first, then accelerate forward during the turn.
         progress = (np.arange(nturn) + 0.5) / nturn
         speed = config.turn_start_speed + (config.turn_forward_speed - config.turn_start_speed) * progress
@@ -106,10 +102,9 @@ def _root_path(initial_yaw, angle, length, config):
         velocity = speed[:, None] * np.column_stack((np.cos(heading), np.sin(heading)))
         positions[1:nturn + 1] = np.cumsum(velocity / PLAN_FPS, axis=0)
         positions[nturn + 1:] = positions[nturn]
-        yaw[:nturn] = turning_yaw[:nturn]
-    progress = np.clip((np.arange(len(times)) - nturn) / nwalk, 0, 1)
+    progress = np.clip((np.arange(len(positions)) - nturn) / nwalk, 0, 1)
     positions += progress[:, None] * length * rotation_2d(initial_yaw + angle)[:, 0]
-    return positions, yaw, nturn, walk_end, release
+    return positions, nturn, walk_end, hold_end
 
 
 def plan_carry_task(object_position, object_quaternion, initial_yaw, final_yaw,
@@ -130,10 +125,10 @@ def plan_carry_task(object_position, object_quaternion, initial_yaw, final_yaw,
         angle = 0.0
     final_yaw = initial_yaw + angle
     # Compute the quantized arc first; its endpoint is independent of walk length.
-    arc, _, nturn, _, _ = _root_path(initial_yaw, angle, 1.0, config)
+    arc, nturn, _, _ = _root_path(initial_yaw, angle, 1.0, config)
     start_rot, end_rot = rotation_2d(initial_yaw), rotation_2d(final_yaw)
     direction = end_rot[:, 0]
-    correction = arc[nturn] + end_rot @ RELEASE_OFFSET - start_rot @ CARRY_OFFSET
+    correction = arc[nturn] + end_rot @ FINAL_OFFSET - start_rot @ CARRY_OFFSET
     forward = float(correction @ direction)
     perpendicular = correction - forward * direction
     radicand = distance**2 - float(perpendicular @ perpendicular)
@@ -142,35 +137,26 @@ def plan_carry_task(object_position, object_quaternion, initial_yaw, final_yaw,
     length = float(np.sqrt(radicand) - forward)
     if length <= 0:
         raise ValueError("Planned straight length must be positive")
-    path, yaw, nturn, walk_end, release = _root_path(initial_yaw, angle, length, config)
+    path, nturn, walk_end, hold_end = _root_path(initial_yaw, angle, length, config)
 
     carry_pos = pos.copy()
     carry_pos[2] += lift
-    release_pos = carry_pos.copy()
-    release_pos[:2] += path[-1] + end_rot @ RELEASE_OFFSET - start_rot @ CARRY_OFFSET
-    release_pos[2] -= lower
+    final_pos = carry_pos.copy()
+    final_pos[:2] += path[-1] + end_rot @ FINAL_OFFSET - start_rot @ CARRY_OFFSET
+    final_pos[2] -= lower
     # World-yaw rotation times the original wxyz object orientation.
     c, s = np.cos(angle/2), np.sin(angle/2)
     w, x, y, z = quat
-    release_quat = np.array([c*w-s*z, c*x-s*y, c*y+s*x, c*z+s*w])
+    final_quat = np.array([c*w-s*z, c*x-s*y, c*y+s*x, c*z+s*w])
 
-    # Same projection, lookahead, XY deadzone and length clamp as concat.py.
-    future = np.minimum(np.arange(len(path)) + round(0.5 * PLAN_FPS), release-1)
-    delta = path[future] - path
-    c, s = np.cos(yaw), np.sin(yaw)
-    xy = np.column_stack((c*delta[:, 0]+s*delta[:, 1], -s*delta[:, 0]+c*delta[:, 1]))
-    norms = np.linalg.norm(xy, axis=1)
-    xy[norms < 0.02] = 0
-    xy *= np.minimum(1, 0.15 / np.maximum(norms, 1e-12))[:, None]
+    # dx is computed online from this fixed world-frame base endpoint.
+    base_goal_xy = pos[:2] - start_rot @ CARRY_OFFSET + path[-1]
     sparse = np.zeros((len(path), 2), dtype=np.float32)
-    sparse[:release, 0] = xy[:release, 0]
     sparse[:nturn, 1] = angle
-    drop = np.zeros((len(path), 1), dtype=np.float32)
-    drop[release:] = 1
     return CarryPlan(
         carry_pos.astype(np.float32), quat.astype(np.float32),
-        release_pos.astype(np.float32), release_quat.astype(np.float32),
-        sparse, drop, nturn, walk_end, release, angle, length,
+        final_pos.astype(np.float32), final_quat.astype(np.float32),
+        sparse, base_goal_xy.astype(np.float32), nturn, walk_end, hold_end, angle, length,
     )
 
 
@@ -186,8 +172,8 @@ def sample_carry_plan(object_position, object_quaternion, initial_yaw, outward_n
             rng.uniform(*config.lift_range), rng.uniform(*config.lower_range),
             np.sqrt(rng.uniform(*(np.square(config.distance_range)))), config,
         )
-        displacement = plan.release_position[:2] - plan.carry_position[:2]
+        displacement = plan.final_position[:2] - plan.carry_position[:2]
         bearing = np.arctan2(displacement[1], displacement[0]) - normal_yaw
         if abs(np.arctan2(np.sin(bearing), np.cos(bearing))) <= sector:
             return plan
-    raise ValueError("Cannot sample a release goal in the outward table sector")
+    raise ValueError("Cannot sample a final goal in the outward table sector")

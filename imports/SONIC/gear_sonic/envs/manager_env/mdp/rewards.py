@@ -876,30 +876,12 @@ def reward_object_final_goal_success(
     threshold: float = 0.1,
     goal_type: str = "release",
     phase: str | None = None,
-    require_physical_release_after_request: bool = False,
 ) -> torch.Tensor:
-    """Reward successful release using goal proximity on the preceding step.
-
-    With release checking enabled, overwrite goal proximity each control step
-    before the drop request, then freeze the last pre-release value. Reward is
-    zero before the request; afterward it requires that frozen value and current
-    confirmed physical release. The object may fall outside the goal radius.
-    The saved value resets with each environment.
-    Without release checking, retain the original per-step distance criterion.
-    """
+    """Reward reaching the selected object goal within the active phase."""
     command = env.command_manager.get_term(command_name)
     in_goal = _object_final_goal_distance(env, command_name, asset_cfg, goal_type) < threshold
     active = _object_goal_phase_mask(command, phase) if phase is not None else torch.ones_like(in_goal)
-    if require_physical_release_after_request:
-        release = command.is_release_phase()
-        state = command.sparse_command_state
-        state.release_goal_reached.copy_(
-            torch.where(release, state.release_goal_reached, active & in_goal)
-        )
-        success = release & state.release_goal_reached & command.is_physically_released()
-    else:
-        success = in_goal
-    return (active & success).float()
+    return (active & in_goal).float()
 
 
 def object_final_goal_distance_after_contact(
@@ -931,14 +913,9 @@ def object_final_goal_distance_after_generated_start(
     asset_cfg: SceneEntityCfg = SceneEntityCfg("object"),
     goal_type: str = "release",
 ) -> torch.Tensor:
-    """Linear distance cost from generated start until reference release.
-
-    Include the generated-start frame and stop at the first release frame
-    (drop button >= 0.5), independently of reference or physical hand contact.
-    Use a negative weight. Both phase queries include random start offsets.
-    """
+    """Linear distance cost throughout the generated phase, regardless of contact."""
     command = env.command_manager.get_term(command_name)
-    active = command.is_place_generated_phase() & ~command.is_release_phase()
+    active = command.is_place_generated_phase()
     distance = _object_final_goal_distance(env, command_name, asset_cfg, goal_type)
     return torch.where(active, distance, 0.0)
 
@@ -1073,7 +1050,6 @@ def reward_grasp(
     anti_contact_factor: float | None = None,
     hand: str = "right_hand",
     command_name: str = "motion",
-    disable_after_release: bool = False,
 ) -> torch.Tensor:
     """Compute reward for successful grasp based on finger contact count.
 
@@ -1091,7 +1067,6 @@ def reward_grasp(
             contact label is active for the given hand.
         hand: Which hand's contact label to use ("left_hand" or "right_hand").
         command_name: Name of the tracking command term.
-        disable_after_release: Stop rewarding grasp at the reference drop request.
 
     Returns:
         Reward tensor of shape (num_envs,) in [0, 1].
@@ -1130,9 +1105,6 @@ def reward_grasp(
         else:
             reward_out = reward * in_contact_f
 
-    if disable_after_release:
-        command = env.command_manager.get_term(command_name)
-        reward_out = torch.where(command.is_release_phase(), 0.0, reward_out)
     return reward_out
 
 

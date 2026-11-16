@@ -144,11 +144,46 @@ class EventCfg:
     randomize_table_size = None
     randomize_object_size = None
     randomize_object_mass = None
+    randomize_object_physics = None
     randomize_robot_material = None
     randomize_dome_light = None
     randomize_floor_material = None
     randomize_table_material = None
     randomize_object_material = None
+
+
+def randomize_object_physics(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor | None,
+    asset_cfg: SceneEntityCfg,
+    mass_scale_range: tuple[float, float],
+    com_offset_range: tuple[float, float],
+):
+    """Sample rigid-object mass/CoM once at startup; scale inertia with mass.
+
+    CoM offsets are in the object's local frame. PhysX property setters use
+    CPU tensors. Configure this as a startup event, not a reset event.
+    """
+    if not 0 < mass_scale_range[0] <= mass_scale_range[1]:
+        raise ValueError("mass_scale_range must be ordered and strictly positive")
+
+    asset: RigidObject = env.scene[asset_cfg.name]
+    if env_ids is None:
+        env_ids = torch.arange(env.scene.num_envs, device="cpu")
+    else:
+        env_ids = env_ids.cpu()
+
+    view = asset.root_physx_view
+    masses = view.get_masses().clone()
+    inertias = view.get_inertias().clone()
+    coms = view.get_coms().clone()
+    scales = torch.empty_like(masses[env_ids]).uniform_(*mass_scale_range)
+    masses[env_ids] *= scales
+    inertias[env_ids] *= scales
+    coms[env_ids, :3] += torch.empty_like(coms[env_ids, :3]).uniform_(*com_offset_range)
+    view.set_masses(masses, env_ids)
+    view.set_coms(coms, env_ids)
+    view.set_inertias(inertias, env_ids)
 
 
 def randomize_joint_default_pos(

@@ -3736,16 +3736,28 @@ class TrackingCommand(CommandTerm):
         self.sparse_command_state.reset(env_ids)
 
     def get_sparse_policy_commands(self):
-        """Read the current offline carry command and drop button for each environment.
+        """Online dx to the reference pelvis 0.3 seconds ahead; keep offline dyaw.
 
-        Return [N,2] dx/turn-stage yaw commands in meters/radians and [N,1] buttons
-        using motion_start_time_steps + time_steps. Random starts and motion
-        reloads use the same frame lookup as the robot reference trajectory.
-        This accessor does not apply contact gating or advance phase counters.
+        Use XY distance in meters from the actual pelvis, capped at 0.15.
+        Clamp the lookahead to the motion's last frame. Loaded-motion access
+        handles frame packing and reference transforms.
         """
-        return self.motion_lib.get_sparse_commands(
-            self.motion_ids, self.motion_start_time_steps + self.time_steps
+        motion_steps = self.motion_start_time_steps + self.time_steps
+        x_yaw = self.motion_lib.get_sparse_commands(
+            self.motion_ids, motion_steps
+        ).clone()
+        future_steps = torch.minimum(
+            motion_steps + round(0.5 * self.motion_lib.target_fps),
+            self.motion_lib.get_time_step_total(self.motion_ids) - 1,
         )
+        goal_pos_w = self.motion_lib.get_body_pos_w(self.motion_ids, future_steps)[
+            :, self.motion_anchor_body_index
+        ] + self._env.scene.env_origins
+        distance = torch.linalg.vector_norm(
+            goal_pos_w[:, :2] - self.robot_anchor_pos_w[:, :2], dim=-1
+        )
+        x_yaw[:, 0] = distance.clamp_max(0.15)
+        return x_yaw
 
     def get_release_target_pose(self):
         """Return the shared release-before-fall target in simulation world coordinates.
@@ -3793,31 +3805,6 @@ class TrackingCommand(CommandTerm):
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
 
-    def is_release_phase(self):
-        """Return a per-environment mask for the annotated reference release phase.
-
-        A current drop button of at least 0.5 marks release. Use the same
-        absolute frame lookup as observations, independent of whether the
-        simulated hand has physically released the object yet.
-        """
-        return self.get_sparse_policy_commands()[1].reshape(-1) >= 0.5
-
-    def is_physically_released(self):
-        """Confirm stable release after pickup, excluding premature drops and recontact.
-
-        SparseCommandState requires three consecutive contact-free control steps
-        after a drop request. Read current forces as well so a latched release
-        cannot count as success while the hand is touching the object again.
-        """
-        state = self.sparse_command_state
-        hand_force = torch.linalg.vector_norm(
-            self._env.scene["object_to_hand_contact_sensor"].data.force_matrix_w, dim=-1
-        ).sum(dim=(1, 2))
-        return (
-            self.is_release_phase() & state.released & ~state.dropped
-            & (hand_force < state.force_threshold)
-        )
-
     def _update_command(self):
         """Advance the motion time cursor by one step and handle episode wrap-around.
 
@@ -3840,7 +3827,7 @@ class TrackingCommand(CommandTerm):
         table_force = torch.linalg.vector_norm(
             self._env.scene["object_to_table_contact_sensor"].data.force_matrix_w, dim=-1
         ).sum(dim=(1, 2))
-        self.sparse_command_state.update(hand_force, table_force, self.get_sparse_policy_commands()[1])
+        self.sparse_command_state.update(hand_force, table_force)
         self.time_steps += 1
         env_ids = torch.where(
             self.time_steps + self.motion_start_time_steps

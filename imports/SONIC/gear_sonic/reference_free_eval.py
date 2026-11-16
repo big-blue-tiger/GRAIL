@@ -19,13 +19,27 @@ def prepare_config(config, objects, initial_pose):
     with open_dict(config):
         manager = config.manager_env
         privileged_dim = int(config.algo.config.actor.backbone.module_config_dict.privileged_input_dim)
-        if privileged_dim not in (66, 80, 87):
-            raise ValueError(f"Reference-free play supports privileged input dimensions 66/80/87, got {privileged_dim}")
-        carry_task = privileged_dim in (80, 87)
+        if privileged_dim not in (66, 73, 79):
+            raise ValueError(f"Reference-free play supports privileged input dimensions 66/73/79, got {privileged_dim}")
+        carry_task = privileged_dim in (73, 79)
         privileged = manager.observations.privileged_obs
-        extra_terms = ("target_object_carry_poses_6d", "sparse_target_root_trajectory_command_contact_aware", "drop_button")
+        table_terms = ("table_corners_b", "table_edge_line_b")
+        active_table_terms = [name for name in table_terms if privileged.get(name) is not None]
+        if len(active_table_terms) != 1:
+            raise ValueError("Checkpoint requires exactly one table observation term")
+        table_term_name = active_table_terms[0]
+        table_term = privileged[table_term_name]
+        dual_frame_edge = table_term.params.get("asset_cfg") is not None
+        table_dim = 12 if table_term_name == "table_corners_b" or dual_frame_edge else 6
+        expected_table_dim = privileged_dim - (67 if carry_task else 54)
+        if table_dim != expected_table_dim:
+            raise ValueError(
+                f"Checkpoint's {privileged_dim}D actor requires {expected_table_dim} table inputs, "
+                f"but {table_term_name} produces {table_dim}"
+            )
+        extra_terms = ("target_object_carry_poses_6d", "sparse_target_root_trajectory_command_contact_aware")
         if any((privileged.get(name) is not None) != carry_task for name in extra_terms):
-            raise ValueError("Checkpoint privileged observations do not match its 66/80/87-dimensional actor")
+            raise ValueError("Checkpoint privileged observations do not match its 66/73/79-dimensional actor")
         init_z_offset = float(manager.commands.motion.get("init_z_offset", 0.05))
         object_init_z_offset = float(manager.commands.motion.get("object_init_z_offset", init_z_offset))
         planner = OmegaConf.to_container(OmegaConf.create(config.reference_free.get("planner", {})), resolve=True)
@@ -53,7 +67,7 @@ def prepare_config(config, objects, initial_pose):
         # Keep observation phase gates; ReferenceFreeCommand uses sparse playback
         # start as the online counterpart of the training generated-start frame.
         manager.observations.privileged_obs.target_object_poses_6d.func = "gear_sonic.envs.manager_env.mdp:target_object_poses_6d"
-        manager.observations.privileged_obs.table_corners_b.params.table_size = objects[0]["table_size"]
+        table_term.params.table_size = objects[0]["table_size"]
         manager.rewards = {"_target_": "builtins.dict"}
         manager.events = {"_target_": "builtins.dict"}
         manager.curriculum = {"_target_": "builtins.dict"}

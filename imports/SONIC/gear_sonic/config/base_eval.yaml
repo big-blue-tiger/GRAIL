@@ -7,14 +7,24 @@ defaults:
 
 checkpoint: ???
 
+manager_env:
+  config:
+    # Match carry-table training in both reference-based and reference-free play.
+    table_edge: "-Y"
+  observations:
+    privileged_obs:
+      table_edge_line_b:
+        params:
+          table_edge: ${manager_env.config.table_edge}
+
 reference_free:
   enabled: false
-  dataset_dir: ../../data/hf_dataset/data_update/data/pickup_table_walk_concat
+  dataset_dir: /home/tide/robot/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_300_no_release_fixed
   initial_pose_file: ../../outputs/pickup_table__alcohol_1__000_first_frame.pkl
   success_threshold: 0.1
   terminate_on_success: true
   debug_vis: true
-  # Only used for the 87D carry-table student; legacy 66D play is unchanged.
+  # Used for carry-and-hold students (79D dual-frame edge / legacy 73D edge or 79D corners).
   planner:
     lift_range: [0.20, 0.35]
     lower_range: [0.05, 0.14]
@@ -24,7 +34,7 @@ reference_free:
     turn_start_speed: -0.15
     turn_forward_speed: 0.4
     walk_speed: 0.4
-    pickup_settle_s: 1.0
+    pickup_settle_s: 2.0
     hold_s: 1.2
 
 # Override checkpoint termination parameters through their native config paths:

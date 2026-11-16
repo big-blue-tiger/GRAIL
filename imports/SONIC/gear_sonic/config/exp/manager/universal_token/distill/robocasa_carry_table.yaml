@@ -1,5 +1,5 @@
 # @package _global_
-# Carry-table training with sparse commands and the pickup/place concatenated dataset.
+# Shared carry-and-hold training with sparse displacement commands.
 
 defaults:
   - /exp/manager/universal_token/distill/robocasa_pickup_table_mlp_decoder_latent_vector_obs_joint_micro_step
@@ -30,15 +30,29 @@ algo:
     actor:
       backbone:
         module_config_dict:
-          # Base state(41) + release/carry goals(18 each) + sparse commands(3).
-          privileged_input_dim: 80
+          # Base state(41, including edge line 12D) + goals(18 each) + commands(2).
+          privileged_input_dim: 79
 
 manager_env:
-  recorders:
-    object_position_success:
-      track_release_success: true
+  events:
+    # One sample per environment at startup, retained across episode resets.
+    randomize_object_physics:
+      _target_: isaaclab.managers.EventTermCfg
+      func: gear_sonic.envs.manager_env.mdp:randomize_object_physics
+      mode: startup
+      params:
+        asset_cfg:
+          _target_: isaaclab.managers.SceneEntityCfg
+          name: object
+        # Inertia uses the same scale as mass; nominal mass is 0.1 kg.
+        mass_scale_range: [0.5, 1.5]
+        com_offset_range: [-0.002, 0.002]
   observations:
     privileged_obs:
+      object_bps:
+        params:
+          # Student-only, fixed per environment; distances stay nonnegative.
+          noise_range: [-0.005, 0.005]
       hand_object_contact_force_magnitude: null
       # Binary contact presence (0/1), retaining the existing one-dimensional slot.
       hand_object_contact_count:
@@ -49,9 +63,20 @@ manager_env:
             _target_: isaaclab.managers.SceneEntityCfg
             name: object_to_hand_contact_sensor
       # Student-only gates: the generated start frame enters the place phase.
-      table_corners_b:
+      # Both object goals also require live base-to-object XY distance < 1.5 m.
+      table_corners_b: null
+      # Same infinite edge in pelvis/hand frames: [p_B(3), d_B(3), p_H(3), d_H(3)].
+      table_edge_line_b:
+        _target_: isaaclab.managers.ObservationTermCfg
+        func: gear_sonic.envs.manager_env.mdp:table_edge_line_b
         params:
+          command_name: motion
+          table_size: ${manager_env.config.table_size}
+          table_edge: ${manager_env.config.table_edge}
           phase: before_generated
+          asset_cfg:
+            _target_: isaaclab.managers.SceneEntityCfg
+            name: object_to_hand_frame_transformer
       target_object_poses_6d:
         _target_: isaaclab.managers.ObservationTermCfg
         func: gear_sonic.envs.manager_env.mdp:target_object_poses_6d
@@ -59,6 +84,7 @@ manager_env:
           command_name: motion
           goal_type: release
           phase: after_generated
+          max_object_distance_xy: 1.5
           asset_cfg:
             _target_: isaaclab.managers.SceneEntityCfg
             name: object_to_hand_frame_transformer
@@ -69,17 +95,13 @@ manager_env:
           command_name: motion
           goal_type: carry
           phase: before_generated
+          max_object_distance_xy: 1.5
           asset_cfg:
             _target_: isaaclab.managers.SceneEntityCfg
             name: object_to_hand_frame_transformer
       sparse_target_root_trajectory_command_contact_aware:
         _target_: isaaclab.managers.ObservationTermCfg
         func: gear_sonic.envs.manager_env.mdp:sparse_target_root_trajectory_command_contact_aware
-        params:
-          command_name: motion
-      drop_button:
-        _target_: isaaclab.managers.ObservationTermCfg
-        func: gear_sonic.envs.manager_env.mdp:drop_button
         params:
           command_name: motion
   commands:
@@ -95,12 +117,12 @@ manager_env:
       # Independent robot/object XY noise, only for reset frames before GRAIL start.
       position_randomization_before_grail_start: true
       pose_range:
-        x: [-0.07, 0.07]
-        y: [-0.07, 0.07]
+        x: [-0.1, 0.1]
+        y: [-0.08, 0.08]
         z: [0.0, 0.0]
         roll: [0.0, 0.0]
         pitch: [0.0, 0.0]
-        yaw: [0.0, 0.0]
+        yaw: [-0.1, 0.1]
       object_position_randomize: true
       object_position_randomization:
         x: 0.05
@@ -115,6 +137,9 @@ manager_env:
         bps_dir: /home/GRAIL/data/hf_dataset/data_update/data/pickup_table_place_concat/bps
   config:
     episode_length_s: 30.0
+    # All 300 slowturn motions select local -Y (86,572 before-generated frames).
+    # Fixed tabletop edge; see analysis/fixed_table_edge/summary.json.
+    table_edge: "-Y"
     object_usd_path: /home/GRAIL/data/hf_dataset/data_update/data/pickup_table_place_concat/object_usd
     enable_robot_table_contact_sensors: true
     enable_hand_body_contact_sensors: true
@@ -145,16 +170,13 @@ manager_env:
     object_pos_deviation:
       params:
         place_generated_threshold: 1.0
-        disable_after_release: true
     anchor_ori_full:
       params:
         # exceeded_anchor_ori compares squared angular error: (60 deg in radians)^2.
         threshold: 1.0
   rewards:
     grasp_reward:
-      weight: 15.0
-      params:
-        disable_after_release: true
+      weight: 20.0
     object_table_contact_after_grasp_penalty:
       _target_: isaaclab.managers.RewardTermCfg
       func: gear_sonic.envs.manager_env.mdp:ObjectTableContactAfterGraspPenalty
@@ -291,15 +313,14 @@ manager_env:
     object_final_goal_success:
       _target_: isaaclab.managers.RewardTermCfg
       func: gear_sonic.envs.manager_env.mdp:reward_object_final_goal_success
-      weight: 10.0
+      weight: 15.0
       params:
         command_name: motion
         goal_type: release
         phase: after_generated
-        require_physical_release_after_request: true
         threshold: ${manager_env.recorders.object_position_success.threshold}
     object_final_goal_distance_after_contact: null
-    # Penalize distance throughout [generated start, release), without contact gating.
+    # Penalize final-goal distance throughout the generated phase.
     object_final_goal_distance_after_generated_start:
       _target_: isaaclab.managers.RewardTermCfg
       func: gear_sonic.envs.manager_env.mdp:object_final_goal_distance_after_generated_start
@@ -310,21 +331,21 @@ manager_env:
     hand_body_contact_penalty:
       _target_: isaaclab.managers.RewardTermCfg
       func: gear_sonic.envs.manager_env.mdp:reward_hand_body_contact_penalty
-      weight: -5.0
+      weight: -10.0
       params:
         source_bodies: *hand_bodies
         force_saturation: 1.0
     body_table_contact_penalty:
       _target_: isaaclab.managers.RewardTermCfg
       func: gear_sonic.envs.manager_env.mdp:reward_hand_table_contact_penalty
-      weight: -5.0
+      weight: -10.0
       params:
         sensor_cfg:
           _target_: isaaclab.managers.SceneEntityCfg
           name: table_to_robot_contact_sensor
         force_saturation: 1.0
     micro_step_penalty:
-      weight: -20.0
+      weight: -30.0
       params:
         # command_name: motion_velocity
         min_step_length: 0.10

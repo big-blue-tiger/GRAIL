@@ -37,8 +37,8 @@ def source_frame_indices(start, end, target_frames, source_fps, target_fps):
 def sample_sparse_labels(motion, start, end, target_frames, target_fps, name):
     """Validate and sample offline commands on the cropped robot timeline.
 
-    Require finite float32 source arrays [T,2] for dx/turn-stage yaw commands and
-    [T,1] for the drop button. Return copies sampled at actual target frame
+    Require finite float32 source arrays [T,2] for dx/turn-stage yaw commands.
+    Return copies sampled at actual target frame
     times using zero-order hold over [start,end). Invalid shapes, missing
     labels or invalid timing raise ValueError including the motion name.
     """
@@ -48,16 +48,11 @@ def sample_sparse_labels(motion, start, end, target_frames, target_fps, name):
             or not np.isfinite(fps) or not np.isfinite(target_fps) or fps <= 0 or target_fps <= 0):
         raise ValueError(f"{name}: invalid sparse label time interval")
     indices = source_frame_indices(start, end, target_frames, fps, target_fps)
-    result = {}
-    for field, dim in (("policy_command_x_yaw", 2), ("policy_command_drop_button", 1)):
-        if field not in motion:
-            raise ValueError(f"{name}: missing required {field}")
-        values = motion[field]
-        if (not isinstance(values, np.ndarray) or values.shape != (total, dim)
-                or values.dtype != np.float32 or not np.isfinite(values).all()):
-            raise ValueError(f"{name}: {field} must be finite float32 [{total},{dim}]")
-        result[field] = values[indices].copy()
-    return result
+    values = motion["policy_command_x_yaw"]
+    if (not isinstance(values, np.ndarray) or values.shape != (total, 2)
+            or values.dtype != np.float32 or not np.isfinite(values).all()):
+        raise ValueError(f"{name}: policy_command_x_yaw must be finite float32 [{total},2]")
+    return {"policy_command_x_yaw": values[indices].copy()}
 
 
 def read_object_goal_pose(meta, prefix, motion_name, meta_path):
@@ -718,15 +713,9 @@ class MotionLibBase:
         return self._motion_num_frames[motion_ids]
 
     def get_sparse_commands(self, motion_ids, motion_steps):
-        """Read current displacement commands and drop buttons from loaded motions.
-
-        Return device tensors [N,2] in meters/radians and [N,1] buttons.
-        motion_steps are absolute frame indices within each loaded motion,
-        including the caller's random start offset. Read the current library
-        tensors so motion reloads do not leave cached labels behind.
-        """
+        """Read offline dx/dyaw labels [N,2] on the packed loaded-motion timeline."""
         indices = self.length_starts[motion_ids] + motion_steps
-        return self._policy_command_x_yaw[indices], self._policy_command_drop_button[indices]
+        return self._policy_command_x_yaw[indices]
 
     def get_release_target_pose(self, motion_ids):
         """Read the annotated object target immediately before reference release.
@@ -1328,7 +1317,6 @@ class MotionLibBase:
         _motion_hand_action_left = []
         _motion_hand_action_right = []
         sparse_x_yaw = []
-        sparse_drop = []
         release_target_pos = []
         release_target_quat = []
         carry_target_pos = []
@@ -1632,7 +1620,6 @@ class MotionLibBase:
             curr_dt = 1.0 / motion_fps
             num_frames = curr_motion.global_rotation.shape[0]
             sparse_x_yaw.append(curr_motion.policy_command_x_yaw)
-            sparse_drop.append(curr_motion.policy_command_drop_button)
             release_target_pos.append(curr_motion.release_target_pos)
             release_target_quat.append(curr_motion.release_target_quat)
             if self.m_cfg.get("load_carry_target_pose", False):
@@ -1700,7 +1687,6 @@ class MotionLibBase:
         )
         self._motion_fps = torch.tensor(_motion_fps, device=self._device, dtype=torch.float32)
         self._policy_command_x_yaw = torch.as_tensor(np.concatenate(sparse_x_yaw), device=self._device)
-        self._policy_command_drop_button = torch.as_tensor(np.concatenate(sparse_drop), device=self._device)
         self._release_target_pos = torch.as_tensor(np.stack(release_target_pos), device=self._device)
         self._release_target_quat = torch.as_tensor(np.stack(release_target_quat), device=self._device)
         if self.m_cfg.get("load_carry_target_pose", False):
