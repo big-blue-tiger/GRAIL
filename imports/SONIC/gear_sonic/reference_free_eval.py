@@ -13,6 +13,37 @@ from gear_sonic.utils.reference_free_plan import CarryPlannerConfig
 MODULE = "gear_sonic.envs.manager_env.reference_free"
 
 
+class _CarryRewardValueWindow:
+    """Show the latest control-step predictions alongside the viewport."""
+
+    def __init__(self, num_envs):
+        import omni.ui as ui
+
+        self._window = ui.Window("CarryRewardValue", width=510, height=460)
+        self._rows = []
+        with self._window.frame, ui.VStack(spacing=4):
+            self._step = ui.Label("Waiting for predictions", height=24)
+            with ui.HStack(height=22):
+                ui.Label("Env", width=56)
+                ui.Label("Reward")
+                ui.Label("Value")
+                ui.Label("Advantage (TD)")
+            with ui.ScrollingFrame(), ui.VStack():
+                for env_id in range(num_envs):
+                    with ui.HStack(height=22):
+                        ui.Label(str(env_id), width=56)
+                        self._rows.append((ui.Label(""), ui.Label(""), ui.Label("")))
+
+    def update(self, step, predictions):
+        self._step.text = f"Control step {step}"
+        for labels, row in zip(self._rows, predictions, strict=True):
+            for label, number in zip(labels, row, strict=True):
+                label.text = f"{number:.9g}"
+
+    def close(self):
+        self._window.destroy()
+
+
 def prepare_config(config, objects, initial_pose):
     """Replace training managers with the minimal student inference environment."""
     config = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
@@ -140,6 +171,9 @@ def run(config):
 
     from isaaclab.app import AppLauncher
 
+    if config.reference_free.get("show_reward_value", False) and not config.algo.config.get("carry_reward_value", False):
+        raise ValueError("reference_free.show_reward_value requires a CarryRewardValue checkpoint")
+
     objects, pose = load_scene_inputs(
         config.reference_free.dataset_dir, config.reference_free.initial_pose_file, int(config.num_envs)
     )
@@ -182,12 +216,16 @@ def _play(config, simulation_app):
     env_cfg.sim.device = str(config.get("device", "cuda:0"))
     raw_env = ManagerBasedRLEnv(cfg=env_cfg)
     env = None
+    carry_window = None
     results = []
     carry_predictions = []
     completed = set()
     output_dir = Path(config.manager_env.config.save_rendering_dir)
     report_path = Path(config.get("run_once_report_path") or output_dir / "reference_free_results.json")
     try:
+        show_reward_value = config.reference_free.get("show_reward_value", False)
+        if show_reward_value and not raw_env.sim.has_gui():
+            raise ValueError("reference_free.show_reward_value requires the Isaac Sim GUI (headless=False)")
         env = ReferenceFreeEnvWrapper(raw_env, env_cfg.config)
         env.set_is_evaluating(True)
         obs = env.reset_all()
@@ -216,10 +254,15 @@ def _play(config, simulation_app):
         command = raw_env.command_manager.get_term("motion")
         carry_model = None
         if config.algo.config.get("carry_reward_value", False):
-            carry = checkpoint["carry_reward_value"]
+            carry = checkpoint.get("carry_reward_value")
+            if carry is None:
+                raise ValueError("Checkpoint is missing CarryRewardValue weights and observation layout")
             env.carry_observation = IsaacCarryObservation(env, carry["layout"]["body_names"], task=command.task)
             carry_model = CarryRewardValue().to(env.device).eval()
             carry_model.load_state_dict(carry["models"])
+            gamma = float(config.algo.config.gamma)
+            if show_reward_value:
+                carry_window = _CarryRewardValueWindow(env.num_envs)
         del checkpoint, state_dict
         policy.eval()
         steps = 0
@@ -227,13 +270,22 @@ def _play(config, simulation_app):
             while simulation_app.is_running():
                 policy.init_rollout()
                 actions = policy.rollout(obs_dict=obs)
-                obs, _, _, info = env.step({
+                obs, _, dones, info = env.step({
                     "actions": policy.action_mean.detach(),
                     "obs_dict": actions["obs_dict"],
                     "action_mode": "direct_latent",
                 })
                 if carry_model is not None:
-                    carry_predictions.append(carry_model(info["carry_reward_input"]).cpu().numpy())
+                    reward, value = carry_model(info["carry_reward_input"]).unbind(dim=-1)
+                    next_value = carry_model.value(env.carry_observation.observe()).squeeze(-1)
+                    # Done environments have already reset. Use the PPO timeout correction for truncations.
+                    bootstrap_value = next_value.masked_fill(dones.bool(), 0.0)
+                    bootstrap_value = torch.where(info["time_outs"], value, bootstrap_value)
+                    advantage = reward + gamma * bootstrap_value - value
+                    predictions = torch.stack((reward, value, advantage), dim=-1).cpu().numpy()
+                    carry_predictions.append(predictions)
+                    if carry_window is not None:
+                        carry_window.update(steps + 1, predictions)
                 for result in command.results:
                     env_id = result["env_id"]
                     if config.get("run_once", False) and env_id in completed:
@@ -252,11 +304,18 @@ def _play(config, simulation_app):
                 if config.get("max_render_steps", 0) and steps >= config.max_render_steps:
                     break
     finally:
+        if carry_window is not None:
+            carry_window.close()
         report_path.parent.mkdir(parents=True, exist_ok=True)
         if carry_predictions:
             output_dir.mkdir(parents=True, exist_ok=True)
             predictions = np.stack(carry_predictions)
-            np.savez(output_dir / "reward_value.npz", reward=predictions[..., 0], value=predictions[..., 1])
+            np.savez(
+                output_dir / "reward_value.npz",
+                reward=predictions[..., 0],
+                value=predictions[..., 1],
+                advantage=predictions[..., 2],
+            )
         successes = sum(result["success"] for result in results)
         with report_path.open("w", encoding="utf-8") as stream:
             json.dump({

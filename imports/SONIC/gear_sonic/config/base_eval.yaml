@@ -25,6 +25,7 @@ reference_free:
   success_threshold: 0.1
   terminate_on_success: true
   debug_vis: true
+  show_reward_value: false  # Show per-environment model predictions in the Isaac Sim GUI.
   # Used for carry-and-hold students (79D dual-frame edge / legacy 73D edge or 79D corners).
   planner:
     lift_range: [0.20, 0.35]

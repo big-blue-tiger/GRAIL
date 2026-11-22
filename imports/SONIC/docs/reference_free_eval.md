@@ -93,6 +93,27 @@ release 18 + carry 18 + sparse 2，共 79 维；动作仍为 64 维 latent + 2 �
 以及计划阶段边界。位置包含环境 origin；`final_distance` 是诊断值，松手下落后
 它可能增大，而已锁存的 `success` 仍为真。视频继续使用现有 render recorder。
 
+带 `CarryRewardValue` 权重的 checkpoint 可以在 Isaac Sim 窗口内实时查看预测。
+将上面的 `+headless=True` 改为 `+headless=False`，再添加
+`reference_free.show_reward_value=True`。如果 shell 设置过 `HEADLESS=1`，启动时用 `HEADLESS=0`。
+`CarryRewardValue` 面板每个控制步刷新一次，按环境编号显示本步的 `Reward`、`Value` 和
+`Advantage (TD)`，环境较多时可滚动查看。`Reward` 对应模型预测 $\hat r(s_t,a_t)$，
+`Value` 对应动作执行前的预测 $\hat V(s_t)$。同一行的单步优势在动作执行后计算：
+
+$$
+\hat A_t^{\mathrm{TD}} = \hat r(s_t,a_t) + \gamma B_t - \hat V(s_t), \qquad
+B_t = \begin{cases}
+\hat V(s_t), & \text{time-out} \\
+0, & \text{terminated without time-out} \\
+\hat V(s_{t+1}), & \text{episode continues}
+\end{cases}
+$$
+
+折扣因子 $\gamma$ 取训练配置的 `algo.config.gamma`，carry-table 默认 `0.99`。
+超时沿用 PPO 的价值补偿。单步 TD 优势可随动作立即显示，完整 GAE 则使用后续多步的 TD 残差。
+退出后，渲染目录的 `reward_value.npz` 包含 `reward`、`value` 和 `advantage`，
+三个数组均使用 `[step - 1, env_id]` 回查指定控制步和环境。
+
 旧 **66 维 privileged 输入**的 joint_micro_step checkpoint 自动沿用原来的单目标
 抬升测试：目标在初始位置上方 0.4–0.7 m，成功仍按终止时最终位置判断。
 

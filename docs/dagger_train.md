@@ -20,23 +20,6 @@ python -u -m grail.datatool.batch_filter_teacher_policy \
 
 ### 在本地训练
 
-训练会自动读取 `motion_file` 所在数据集的 `meta/<motion_key>.pkl`。
-若包含 `transition_start_frame` 和 `transition_end_frame`，则与 play 使用同一套残差过渡：
-起始帧之前为纯 SONIC，过渡区间内 GRAIL 残差系数从 0 线性递增至 1，结束帧之后为 SONIC + 完整 GRAIL 残差。
-若还有 `residual_fade_out_start_frame` 和 `residual_fade_out_end_frame`，则在此基础上乘以
-`1 - clamp((f - start) / (end - start), 0, 1)`：抓握后的过渡段从 1 递减至 0，
-第一帧 Kimodo 持物移动起保持为 0。两个渐出标签由 place 拼接器写入，按输出 motion FPS
-使用零基帧索引，包含两端，须成对提供且满足 `0 <= start < end < total_frames`。
-系数按各环境当前 motion 的实际帧计算，包含随机起始偏移与源数据帧率换算；没有过渡元数据的 motion 保持原行为。
-DAgger 的教师执行动作和蒸馏目标均应用此系数（包括 action-chunk）；学生的完整 latent 输出通过该目标学习，不直接乘残差系数。
-使用拼接数据时，将训练命令的 `motion_file`、`object_motion_file`、`bps_dir` 和 `object_usd_path` 指向拼接数据集，并保留同级 `meta` 目录即可，无需额外开关。
-若希望每次都从行走第一帧开始，再加 `++manager_env.commands.motion.start_from_first_frame=True` 和 `++manager_env.commands.motion.sample_before_contact=False`。
-
-`joint_micro_step` 启用 `algo.config.teacher_termination_loss_override`：超过教师终止阈值、但尚未超过学生终止阈值的状态不参与 BC loss。BC loss 按剩余有效样本数归一化，再乘基础调度的 BC 系数；全部被屏蔽时 loss 为零。PPO/BC 调度系数不随接触标签改变。
-
-`joint_micro_step` 继承的 `action_acc_l2` 对 `joint_pos.processed_actions`（已包含逐关节缩放、偏置和裁剪的目标角度）计算二阶差分，再除以控制周期 `step_dt` 的平方，最后平方求和。它与实际关节加速度惩罚 `joint_acc_l2` 具有相同单位，两项初始权重均为 `-2.5e-7`；这不保证实际奖励贡献相等。
-若需平均贡献接近 1:1，在同一训练窗口读取 `Episode_Reward/action_acc_l2` 和 `Episode_Reward/joint_acc_l2`，分别取平均值的绝对值 `P_action`、`P_joint`，使用 `w_action_new = w_action_current * P_joint / P_action` 校准，并在后续 rollout 复核。两项日志已包含权重和相同的时间归一化，无需再次乘权重；`P_action` 接近零时不能使用此比例。目标角度跳变、接触冲击和 PD 跟踪误差会使比例随策略变化。
-
 ```bash
 cd /home/tide/robot/GRAIL/imports/SONIC
 
@@ -83,20 +66,6 @@ CUDA_VISIBLE_DEVICES=0 bash grail/visualization/scripts/visualize.sh \
 
 ## 服务器端训练
 ```bash
-cd /home/GRAIL/imports/SONIC
-
-python gear_sonic/train_agent_trl.py \
-  +exp=manager/universal_token/distill/robocasa_pickup_table_mlp_decoder_latent_vector_obs_joint_micro_step \
-  headless=True \
-  num_envs=1024 \
-  experiment_name=mlp_normalize_low_lr \
-  manager_env.config.object_usd_path=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_cleaned_succeeded/object_usd \
-  manager_env.commands.motion.motion_lib_cfg.motion_file=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_cleaned_succeeded/robot \
-  manager_env.commands.motion.motion_lib_cfg.object_motion_file=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_cleaned_succeeded/objects \
-  manager_env.commands.motion.motion_lib_cfg.bps_dir=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_cleaned_succeeded/bps \
-  manager_env.commands.motion.motion_lib_cfg.asset.assetRoot=/home/GRAIL/imports/SONIC/gear_sonic/data/assets/robot_description/mjcf/ \
-  algo.config.teacher_checkpoint=/home/GRAIL/imports/SONIC/models/pnp_table/last.pt \
-  algo.config.num_learning_iterations=10000 
 
 CUDA_VISIBLE_DEVICES=2 
 WANDB_MODE=offline python gear_sonic/train_agent_trl.py \
@@ -287,7 +256,6 @@ python gear_sonic/eval_agent_trl.py \
 
 ```bash
 cd /home/GRAIL/imports/SONIC
-
 python gear_sonic/eval_agent_trl.py \
   +checkpoint=/home/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1109robocasa_carry_table-randomized-20261108_164252/model_step_009000.pt \
   +headless=True ++num_envs=32 +run_once=True \
@@ -300,9 +268,23 @@ python gear_sonic/eval_agent_trl.py \
   ++manager_env.config.render_results=True \
   ++manager_env.config.save_rendering_dir=/home/GRAIL/outputs/1109robocasa_carry_table-9000 \
   '~manager_env/recorders=empty' '+manager_env/recorders=render'
-
-
 ```
+
+### 本地 no-ref play
+```bash
+python gear_sonic/eval_agent_trl.py \
+  +checkpoint=/home/tide/robot/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1119robocasa_carry_table-randomized-20261119_081005/last.pt \
+  +headless=False ++num_envs=4 +run_once=False \
+  '++manager_env.config.table_edge=-Y' \
+  ++manager_env.config.episode_length_s=25 \
+  reference_free.enabled=True \
+  reference_free.terminate_on_success=False \
+  reference_free.dataset_dir=/home/tide/robot/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release \
+  reference_free.initial_pose_file=/home/tide/robot/GRAIL/imports/SONIC/models/init_g1_state/pickup_table__alcohol_1__000_first_frame.pkl \
+  ++manager_env.config.gpu_collision_stack_size_exp=27 \
+  reference_free.show_reward_value=True
+```
+
 
 ```bash
   rsync -aP \
@@ -345,9 +327,9 @@ python gear_sonic/eval_agent_trl.py \
   rsync -aP \
   --no-owner --no-group \
   -e "ssh -p 9980 -o ServerAliveInterval=60 -o ServerAliveCountMax=10" \
-    yuguanchao@zz.irmv.top:/home/yuguanchao/data0/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release/ \
-  /home/tide/robot/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release/
-
+    yuguanchao@zz.irmv.top:/home/yuguanchao/data0/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1119robocasa_carry_table-randomized-20261119_081005/config.yaml \
+  /home/tide/robot/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1119robocasa_carry_table-randomized-20261119_081005/
+logs_rl/GRAB_Tracking/1119robocasa_carry_table-randomized-20261119_081005
 sftp://yuguanchao@zz.irmv.top:9980/home/yuguanchao/data0/GRAIL/outputs/1109robocasa_carry_table-9000
 
 ```

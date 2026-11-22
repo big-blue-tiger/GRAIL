@@ -37,6 +37,7 @@ class IsaacCarryObservation:
         self.pack = CarryObservation(self.env.num_envs, self.env.device, self.layout["table_edge"])
         self.last_target = self.robot.data.default_joint_pos[:, self.joint_ids].clone()
         self.reset_mask = torch.ones(self.env.num_envs, dtype=torch.bool, device=self.env.device)
+        self._observation = None
         self.task = task
         self.sample_plans = task is None
         if self.sample_plans:
@@ -51,11 +52,13 @@ class IsaacCarryObservation:
 
     def reset(self):
         self.reset_mask.fill_(True)
+        self._observation = None
 
     def finish_step(self, dones):
         targets = self.joint_action.processed_actions
         self.last_target.copy_(targets)
         self.reset_mask.copy_(dones)
+        self._observation = None
         return targets
 
     def _reset_plans(self, ids, robot_quat, obj, table):
@@ -74,6 +77,12 @@ class IsaacCarryObservation:
         self.goals[ids] = torch.as_tensor(goals, device=self.env.device)
 
     def observe(self):
+        """Pack each state once so value estimation and the next action share the same history."""
+        if self._observation is None:
+            self._observation = self._pack_observation()
+        return self._observation
+
+    def _pack_observation(self):
         scene = self.env.scene
         robot, obj, table = self.robot.data, scene["object"].data, scene["table"].data
         hand = scene["object_to_hand_frame_transformer"].data
