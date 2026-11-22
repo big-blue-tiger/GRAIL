@@ -1,0 +1,40 @@
+# @package _global_
+defaults:
+  - /exp/manager/universal_token/distill/robocasa_carry_table
+  - _self_
+
+experiment_name: 1119robocasa_carry_table-smoke
+smoke_root: /home/GRAIL
+smoke_dataset: ${smoke_root}/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release
+headless: true
+num_envs: 1
+use_wandb: false
+
+manager_env:
+  config:
+    object_usd_path: ${smoke_dataset}/object_usd
+    gpu_collision_stack_size_exp: 26
+  commands:
+    motion:
+      motion_lib_cfg:
+        max_unique_motions: 1
+        motion_file: ${smoke_dataset}/robot
+        object_motion_file: ${smoke_dataset}/objects
+        bps_dir: ${smoke_dataset}/bps
+        asset:
+          assetRoot: ${smoke_root}/imports/SONIC/gear_sonic/data/assets/robot_description/mjcf/
+
+algo:
+  config:
+    teacher_checkpoint: ${smoke_root}/imports/SONIC/models/pnp_table/last.pt
+    num_learning_iterations: 2
+    num_steps_per_env: 4
+    num_learning_epochs: 1
+    num_mini_batches: 1
+    ppo_bc_loss_schedule:
+      adaptive_after_iteration: 1000
+      bc_min_coef: 0.05
+
+callbacks:
+  model_save:
+    save_frequency: 2

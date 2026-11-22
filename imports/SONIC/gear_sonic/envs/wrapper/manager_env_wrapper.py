@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 # Import joint index functions (single source of truth)
 from gear_sonic.envs.env_utils.joint_utils import get_body_joint_indices, get_hand_joint_indices
+from gear_sonic.utils.carry_reward_value import reward_input
 from gear_sonic.utils.runtime_debug import (
     log_invalid_stats,
     tensor_batch_invalid_stats,
@@ -58,6 +59,7 @@ class ManagerEnvWrapper:
         except:  # noqa: E722
             self.force_command = None
         self.is_evaluating = False
+        self.carry_observation = None
         self.start_idx = 0
         self._last_predicted_object_pos = (
             None  # For debug visualization of predicted object position
@@ -590,6 +592,8 @@ class ManagerEnvWrapper:
 
     def reset(self, flatten_dict_obs=True):
         obs, info = self.env.reset()
+        if self.carry_observation is not None:
+            self.carry_observation.reset()
         new_obs = self.process_raw_obs(obs, flatten_dict_obs)
         # Initialize success_lift to False for all envs after reset (used unconditionally in step())
         self.env.success_lift = torch.zeros(
@@ -856,6 +860,7 @@ class ManagerEnvWrapper:
         return torch.stack([left_action, right_action], dim=-1)
 
     def step(self, actions):
+        carry_state = self.carry_observation.observe() if self.carry_observation is not None else None
         if self.action_transform_module is not None:
             # Use provided obs_dict or fall back to stored obs from last reset/step
             if "obs_dict" in actions:
@@ -1130,6 +1135,9 @@ class ManagerEnvWrapper:
 
         # compute dones for compatibility with RSL-RL
         dones = (terminated | truncated).to(dtype=torch.long)
+        if carry_state is not None:
+            targets = self.carry_observation.finish_step(dones)
+            extras["carry_reward_input"] = reward_input(carry_state, targets)
 
         # Zero out action/latent rate buffers for envs that just reset
         # This prevents a false large rate penalty on the first step of a new episode

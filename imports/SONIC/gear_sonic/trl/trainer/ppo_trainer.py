@@ -65,6 +65,7 @@ from gear_sonic.trl.utils import (
     scheduler,
 )
 from gear_sonic.utils import average_meters  # noqa: E402
+from gear_sonic.utils.carry_reward_value import REWARD_INPUT_DIM, CarryRewardValue  # noqa: E402
 from gear_sonic.utils.empirical_normalizer import RolloutLatentMoments  # noqa: E402
 
 console_ = console.Console()
@@ -448,6 +449,17 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
             **kwargs,
         )
         self._init_config()
+        self.carry_reward_value = None
+        if config.get("carry_reward_value", False):
+            from gear_sonic.envs.manager_env.carry_reward_value import IsaacCarryObservation
+
+            self.env.carry_observation = IsaacCarryObservation(self.env, self.env.motion_command.cfg.body_names)
+            models = CarryRewardValue().to(self.accelerator.device)
+            optimizer = torch.optim.Adam(models.parameters(), lr=config.critic_learning_rate)
+            self.carry_reward_value, self.carry_reward_optimizer = self.accelerator.prepare(models, optimizer)
+            self.callback_handler.carry_reward_value = (
+                models, self.carry_reward_optimizer, self.env.carry_observation.layout,
+            )
         self._setup_storage()
 
         if checkpoint is not None:
@@ -1049,6 +1061,9 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
         reward_dim = self.num_critics
         self.storage.register_key("actions", shape=(self.num_act,), dtype=torch.float)
         self.storage.register_key("rewards", shape=(reward_dim,), dtype=torch.float)
+        if self.carry_reward_value is not None:
+            self.storage.register_key("carry_reward_input", shape=(REWARD_INPUT_DIM,))
+            self.storage.register_key("carry_raw_reward", shape=(1,))
         self.storage.register_key("dones", shape=(1,), dtype=torch.bool)
         self.storage.register_key("time_outs", shape=(1,), dtype=torch.bool)
         self.storage.register_key("values", shape=(reward_dim,), dtype=torch.float)
@@ -1737,6 +1752,9 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
 
                 self.ep_infos.append(infos["episode"])
                 self.storage.update_key("rewards", rewards_stored)
+                if self.carry_reward_value is not None:
+                    self.storage.update_key("carry_reward_input", infos["carry_reward_input"])
+                    self.storage.update_key("carry_raw_reward", rewards_stored)
                 self.storage.update_key("dones", dones.unsqueeze(1))
                 self.storage.update_key("time_outs", infos["time_outs"].unsqueeze(1))
                 self.storage.increment_step()
@@ -1792,6 +1810,26 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
                 self.storage.batch_update_data("advantages", advantages)
 
         return obs_dict
+
+    def _fit_carry_reward_value(self):
+        inputs = self.storage.carry_reward_input.flatten(0, 1)
+        rewards = self.storage.carry_raw_reward.flatten(0, 1)
+        values = self.storage.values.flatten(0, 1)
+        squared_error = inputs.new_zeros(2)
+        permutation = torch.randperm(len(inputs), device=inputs.device)
+        for indices in permutation.chunk(self.args.num_mini_batches):
+            features = inputs[indices]
+            labels = torch.cat((rewards[indices], values[indices]), dim=-1)
+            errors = (self.carry_reward_value(features).float() - labels).square()
+            self.carry_reward_optimizer.zero_grad(set_to_none=True)
+            self.accelerator.backward(errors.mean(0).sum())
+            self.carry_reward_optimizer.step()
+            squared_error += errors.detach().sum(0)
+        mse = self.accelerator.reduce(squared_error / len(inputs), reduction="mean")
+        return {
+            "carry_reward_value/reward_rmse": mse[0].sqrt().item(),
+            "carry_reward_value/value_rmse": mse[1].sqrt().item(),
+        }
 
     def _flip_obs(self, obs, key):
         """Mirror observations left-right for symmetry augmentation.
@@ -3172,6 +3210,7 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
 
                 model = self.model
                 self._train_mode()
+            carry_metrics = self._fit_carry_reward_value() if self.carry_reward_value is not None else {}
             with common.Timer("ppo_training"):
                 for ppo_epoch_idx in range(args.num_ppo_epochs):
                     self._collect_latent_moments = update_latent_normalizer and ppo_epoch_idx == 0
@@ -3370,6 +3409,7 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
                 metrics.update({f"Env/{k}": v for k, v in env_log_dict.items()})
                 metrics.update(env_log_dict)
                 metrics.update(log_dict)
+                metrics.update(carry_metrics)
 
                 self.log(metrics)
                 self.ep_infos.clear()
@@ -3675,6 +3715,11 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
             model.policy.load_state_dict(checkpoint["policy_state_dict"], strict=False)
         if "value_state_dict" in checkpoint and model.value_model is not None:
             model.value_model.load_state_dict(checkpoint["value_state_dict"])
+        if self.carry_reward_value is not None:
+            carry = checkpoint["carry_reward_value"]
+            self.accelerator.unwrap_model(self.carry_reward_value).load_state_dict(carry["models"])
+            if resume or warm_resume:
+                self.carry_reward_optimizer.load_state_dict(carry["optimizer"])
 
         if resume or warm_resume:
             # Load optimizer state

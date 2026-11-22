@@ -103,7 +103,7 @@ WANDB_MODE=offline python gear_sonic/train_agent_trl.py \
   +exp=manager/universal_token/distill/robocasa_carry_table \
   headless=True \
   num_envs=6144 \
-  experiment_name=1111robocasa_carry_table-randomized \
+  experiment_name=1119robocasa_carry_table-randomized \
   manager_env.config.object_usd_path=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release/object_usd \
   manager_env.commands.motion.motion_lib_cfg.motion_file=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release/robot \
   manager_env.commands.motion.motion_lib_cfg.object_motion_file=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release/objects \
@@ -116,6 +116,18 @@ WANDB_MODE=offline python gear_sonic/train_agent_trl.py \
   algo.config.ppo_bc_loss_schedule.bc_min_coef=0.05
 ```
 
+
+### 服务器轻量训练验证
+
+在服务器训练环境中运行：
+
+```bash
+cd /home/GRAIL/imports/SONIC
+WANDB_MODE=offline python gear_sonic/train_agent_trl.py \
+  +exp=manager/universal_token/distill/robocasa_carry_table_smoke
+```
+
+此入口创建 1 个真实 Isaac Lab 环境，从原数据集加载 1 条 motion 及其配对物体，执行 2 轮训练，每轮采样 4 个控制步。第二轮结束后，在独立的 smoke 实验目录保存 `model_step_000002.pt`，其中包含策略、原 critic 和两个辅助网络。
 
 ## 纯PNPTABLE PLAY
 
@@ -277,7 +289,7 @@ python gear_sonic/eval_agent_trl.py \
 cd /home/GRAIL/imports/SONIC
 
 python gear_sonic/eval_agent_trl.py \
-  +checkpoint=/home/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1104robocasa_carry_table-20261104_134734/model_step_006000.pt \
+  +checkpoint=/home/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1109robocasa_carry_table-randomized-20261108_164252/model_step_009000.pt \
   +headless=True ++num_envs=32 +run_once=True \
   '++manager_env.config.table_edge=-Y' \
   ++manager_env.config.episode_length_s=25 \
@@ -286,7 +298,7 @@ python gear_sonic/eval_agent_trl.py \
   reference_free.dataset_dir=/home/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release \
   reference_free.initial_pose_file=/home/GRAIL/imports/SONIC/models/init_g1_state/pickup_table__alcohol_1__000_first_frame.pkl \
   ++manager_env.config.render_results=True \
-  ++manager_env.config.save_rendering_dir=/home/GRAIL/outputs/1104robocasa_carry_table-6000 \
+  ++manager_env.config.save_rendering_dir=/home/GRAIL/outputs/1109robocasa_carry_table-9000 \
   '~manager_env/recorders=empty' '+manager_env/recorders=render'
 
 
@@ -333,8 +345,8 @@ python gear_sonic/eval_agent_trl.py \
   rsync -aP \
   --no-owner --no-group \
   -e "ssh -p 9980 -o ServerAliveInterval=60 -o ServerAliveCountMax=10" \
-    yuguanchao@zz.irmv.top:/home/yuguanchao/data0/GRAIL/outputs/1109robocasa_carry_table-9000/ \
-  /home/tide/robot/GRAIL/outputs/1109robocasa_carry_table-9000/
+    yuguanchao@zz.irmv.top:/home/yuguanchao/data0/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release/ \
+  /home/tide/robot/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_1600_no_release/
 
 sftp://yuguanchao@zz.irmv.top:9980/home/yuguanchao/data0/GRAIL/outputs/1109robocasa_carry_table-9000
 

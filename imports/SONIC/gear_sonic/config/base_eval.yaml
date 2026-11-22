@@ -19,6 +19,7 @@ manager_env:
 
 reference_free:
   enabled: false
+  table_height: null  # Optional cuboid tabletop surface height above the environment origin, in meters.
   dataset_dir: /home/tide/robot/GRAIL/data/hf_dataset/data_update/data/pickup_table_slowturn_300_no_release_fixed
   initial_pose_file: ../../outputs/pickup_table__alcohol_1__000_first_frame.pkl
   success_threshold: 0.1

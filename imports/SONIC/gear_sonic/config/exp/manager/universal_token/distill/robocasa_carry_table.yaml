@@ -11,6 +11,7 @@ experiment_name: ${exp_base}_${exp_var}
 algo:
   config:
     num_learning_iterations: 15000
+    carry_reward_value: true
     first_frame_reset_schedule:
       enabled: true
       start: 0.0
@@ -211,8 +212,7 @@ manager_env:
       weight: -2.0
       params:
         command_name: motion
-        min_angle: 0.2617993877991494  # 15 deg
-        ref_margin: 0.08726646259971647  # 5 deg
+        ref_margin: 0.08726646259971647  # 5 deg signed reference-heading error deadband
         std: 0.3490658503988659  # 20 deg
     # Suppress body tracking only in [grail_start_frame, place_generated_start_frame).
     tracking_relative_body_pos_upper:

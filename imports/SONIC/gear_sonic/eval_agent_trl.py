@@ -870,14 +870,28 @@ def main(override_config: omegaconf.OmegaConf):
         model.policy.load_state_dict(state_dict)
         logger.info("Successfully loaded policy state dict")
 
+    carry_report = config.get("carry_reward_value_report")
+    carry_model = None
+    if carry_report:
+        from gear_sonic.envs.manager_env.carry_reward_value import IsaacCarryObservation
+        from gear_sonic.utils.carry_reward_value import OBSERVATION_DIM, CarryRewardValue
+
+        carry = checkpoint["carry_reward_value"]
+        env.carry_observation = IsaacCarryObservation(env, carry["layout"]["body_names"])
+        carry_model = CarryRewardValue().to(device).eval()
+        carry_model.load_state_dict(carry["models"])
+        carry_stats = torch.zeros(5, 3, device=device)
+
     render_recorder = _manager_env(env).recorder_manager._terms.get("render_envs")
-    if render_recorder is not None:
+    if render_recorder is not None or carry_model is not None:
         if model.value_model is not None and checkpoint.get("value_state_dict") is not None:
             model.value_model.load_state_dict(checkpoint["value_state_dict"])
-            render_recorder.enable_value_overlay(
-                model.value_model.eval(), config.algo.config.gamma, config.algo.config.lam
-            )
-        else:
+            model.value_model.eval()
+            if render_recorder is not None:
+                render_recorder.enable_value_overlay(
+                    model.value_model, config.algo.config.gamma, config.algo.config.lam,
+                )
+        elif render_recorder is not None:
             logger.warning("No trained critic in checkpoint; skipping critic/GAE video subtitles")
 
     state.global_step = checkpoint["state"].global_step
@@ -1306,6 +1320,8 @@ def main(override_config: omegaconf.OmegaConf):
                         env.end_render_results()
                     break
 
+                if carry_model is not None:
+                    old_value = value_model.evaluate(obs_dict=obs_dict)
                 results = env.step(actor_state)
                 obs_dict, rewards, dones, infos = (
                     results[0],
@@ -1313,6 +1329,21 @@ def main(override_config: omegaconf.OmegaConf):
                     results[2],
                     results[3],
                 )  # noqa: F841
+                if carry_model is not None:
+                    features = infos["carry_reward_input"]
+                    labels = torch.cat((rewards.reshape(-1, 1), old_value), dim=-1)
+                    error = (carry_model(features) - labels).square()
+                    planner_state = features[:, OBSERVATION_DIM - 10:OBSERVATION_DIM]
+                    _, yaw, _, _, _, started, _, arrived, _, _ = planner_state.unbind(-1)
+                    turn = started.bool() & yaw.ne(0)
+                    masks = torch.stack((
+                        torch.ones_like(turn), ~started.bool(), turn & ~arrived.bool(),
+                        started.bool() & ~turn & ~arrived.bool(), arrived.bool(),
+                    ))
+                    if run_once:
+                        masks &= ~envs_completed
+                    carry_stats[:, 0] += masks.sum(1)
+                    carry_stats[:, 1:] += masks.float() @ error
                 previous_dones = dones.to(device=device, dtype=torch.bool).reshape(-1)
                 if run_once:
                     episode_steps[~envs_completed] += 1
@@ -1375,6 +1406,20 @@ def main(override_config: omegaconf.OmegaConf):
                 for obs_key in obs_dict.keys():  # noqa: SIM118
                     obs_dict[obs_key] = obs_dict[obs_key].to(device)
 
+    if carry_model is not None:
+        summary = {}
+        for phase, (count, reward_error, value_error) in zip(
+            ("all", "pickup", "turn", "carry", "arrival"), carry_stats.tolist(),
+        ):
+            summary[phase] = {
+                "count": int(count),
+                "reward_rmse": (reward_error / count) ** 0.5 if count else None,
+                "value_rmse": (value_error / count) ** 0.5 if count else None,
+            }
+        report_path = Path(carry_report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        logger.info("Carry reward/value RMSE saved to {}", report_path)
     env.end_render_results()
 
     if teacher_rollout_dir:

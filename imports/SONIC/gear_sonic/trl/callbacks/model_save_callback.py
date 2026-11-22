@@ -59,6 +59,7 @@ class ModelSaveCallback(TrainerCallback):
         optimizer = kwargs.get("optimizer")
         lr_scheduler = kwargs.get("lr_scheduler")
         env = kwargs.get("env")
+        carry_reward_value = kwargs.get("carry_reward_value")
 
         if state.is_world_process_zero and not env.is_evaluating:
             # Only save regular checkpoints if save_last_only is False
@@ -72,6 +73,7 @@ class ModelSaveCallback(TrainerCallback):
                     env_state_dict,
                     args,
                     f"{self.save_dir}/model_step_{state.global_step:06d}.pt",
+                    carry_reward_value,
                 )
 
             # Always save last checkpoint every 50 steps
@@ -85,6 +87,7 @@ class ModelSaveCallback(TrainerCallback):
                     env_state_dict,
                     args,
                     f"{self.save_dir}/last.pt",
+                    carry_reward_value,
                 )
                 # self.export_policy_to_onnx(env, state, model)
 
@@ -116,7 +119,8 @@ class ModelSaveCallback(TrainerCallback):
 
     @classmethod
     def save_checkpoint(
-        cls, model, optimizer, lr_scheduler, state, env_state_dict, args, save_path
+        cls, model, optimizer, lr_scheduler, state, env_state_dict, args, save_path,
+        carry_reward_value=None,
     ):
         if model is not None:
             # Save model, optimizer, scheduler and training state
@@ -138,6 +142,13 @@ class ModelSaveCallback(TrainerCallback):
 
             if hasattr(model, "disc_model") and model.disc_model is not None:
                 checkpoint["disc_state_dict"] = model.disc_model.state_dict()
+            if carry_reward_value is not None:
+                models, carry_optimizer, layout = carry_reward_value
+                checkpoint["carry_reward_value"] = {
+                    "models": models.state_dict(),
+                    "optimizer": carry_optimizer.state_dict(),
+                    "layout": layout,
+                }
 
             import tempfile
             import time
@@ -146,16 +157,11 @@ class ModelSaveCallback(TrainerCallback):
 
             for attempt in range(5):
                 try:
-                    # Save to a temp file first, then atomically rename
-                    # This prevents corrupted partial checkpoints on filesystem failures
                     with tempfile.NamedTemporaryFile(
                         dir=save_dir, delete=False, suffix=".pt.tmp"
                     ) as tmp_file:
                         tmp_path = tmp_file.name
-
                     torch.save(checkpoint, tmp_path)
-
-                    # Atomic rename (os.replace is atomic on POSIX systems)
                     os.replace(tmp_path, save_path)
                     print(f"Saved model checkpoint to {save_path}")
                     break

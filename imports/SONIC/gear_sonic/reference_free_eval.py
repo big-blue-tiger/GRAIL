@@ -45,6 +45,23 @@ def prepare_config(config, objects, initial_pose):
         planner = OmegaConf.to_container(OmegaConf.create(config.reference_free.get("planner", {})), resolve=True)
         if carry_task:
             CarryPlannerConfig(**planner)
+        table_height = config.reference_free.get("table_height")
+        if table_height is not None:
+            if manager.config.get("table_usd_path") is not None:
+                raise ValueError("reference_free.table_height requires a cuboid table")
+            # All environments use the first object's cuboid dimensions.
+            table_center_z = float(table_height) - objects[0]["table_size"][2] / 2
+            objects = [
+                {
+                    **item,
+                    "table_position": [*item["table_position"][:2], table_center_z],
+                    "position": [
+                        *item["position"][:2],
+                        item["position"][2] + (table_center_z - item["table_position"][2]),
+                    ],
+                }
+                for item in objects
+            ]
         manager.commands = {
             "_target_": "gear_sonic.envs.manager_env.mdp.commands.CommandsCfg",
             "motion": {
@@ -112,7 +129,7 @@ def prepare_config(config, objects, initial_pose):
         scene.student_use_motion_hand_actions = False
         if carry_task:
             scene.teacher_use_motion_hand_actions = False
-            scene.enable_robot_table_contact_sensors = False
+            scene.enable_robot_table_contact_sensors = config.algo.config.get("carry_reward_value", False)
             scene.enable_hand_body_contact_sensors = False
     return config
 
@@ -152,9 +169,11 @@ def _play(config, simulation_app):
     import torch
     from isaaclab.envs import ManagerBasedRLEnv
 
+    from gear_sonic.envs.manager_env.carry_reward_value import IsaacCarryObservation
     from gear_sonic.envs.manager_env.reference_free import ReferenceFreeEnvWrapper
     from gear_sonic.trl.utils.common import custom_instantiate
     from gear_sonic.utils import obs_utils
+    from gear_sonic.utils.carry_reward_value import CarryRewardValue
     from gear_sonic.utils.common import seeding
 
     seeding(config.seed)
@@ -164,6 +183,7 @@ def _play(config, simulation_app):
     raw_env = ManagerBasedRLEnv(cfg=env_cfg)
     env = None
     results = []
+    carry_predictions = []
     completed = set()
     output_dir = Path(config.manager_env.config.save_rendering_dir)
     report_path = Path(config.get("run_once_report_path") or output_dir / "reference_free_results.json")
@@ -193,19 +213,27 @@ def _play(config, simulation_app):
         if state_dict is None:
             raise ValueError("Checkpoint has neither actor_model_state_dict nor policy_state_dict")
         policy.load_state_dict(state_dict, strict=True)
+        command = raw_env.command_manager.get_term("motion")
+        carry_model = None
+        if config.algo.config.get("carry_reward_value", False):
+            carry = checkpoint["carry_reward_value"]
+            env.carry_observation = IsaacCarryObservation(env, carry["layout"]["body_names"], task=command.task)
+            carry_model = CarryRewardValue().to(env.device).eval()
+            carry_model.load_state_dict(carry["models"])
         del checkpoint, state_dict
         policy.eval()
-        command = raw_env.command_manager.get_term("motion")
         steps = 0
         with torch.inference_mode():
             while simulation_app.is_running():
                 policy.init_rollout()
                 actions = policy.rollout(obs_dict=obs)
-                obs, _, dones, _ = env.step({
+                obs, _, _, info = env.step({
                     "actions": policy.action_mean.detach(),
                     "obs_dict": actions["obs_dict"],
                     "action_mode": "direct_latent",
                 })
+                if carry_model is not None:
+                    carry_predictions.append(carry_model(info["carry_reward_input"]).cpu().numpy())
                 for result in command.results:
                     env_id = result["env_id"]
                     if config.get("run_once", False) and env_id in completed:
@@ -225,6 +253,10 @@ def _play(config, simulation_app):
                     break
     finally:
         report_path.parent.mkdir(parents=True, exist_ok=True)
+        if carry_predictions:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            predictions = np.stack(carry_predictions)
+            np.savez(output_dir / "reward_value.npz", reward=predictions[..., 0], value=predictions[..., 1])
         successes = sum(result["success"] for result in results)
         with report_path.open("w", encoding="utf-8") as stream:
             json.dump({

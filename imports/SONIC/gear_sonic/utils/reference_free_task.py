@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import torch
 
 from gear_sonic.utils.reference_free_plan import PLAN_FPS
@@ -35,12 +36,14 @@ class OfflineCarryTask:
             sparse = self.sparse.new_zeros(len(self.steps), capacity, 2)
             sparse[:, :self.sparse.shape[1]] = self.sparse
             self.sparse = sparse
-        for env_id, plan in zip(env_ids.tolist(), plans):
-            length = len(plan.sparse)
-            self.sparse[env_id] = 0
-            self.sparse[env_id, :length] = torch.as_tensor(plan.sparse, device=self.device)
-            self.base_goal_xy[env_id] = torch.as_tensor(plan.base_goal_xy, device=self.device)
-            self.final_frame[env_id] = plan.hold_end_frame
+        sparse = np.zeros((len(plans), self.sparse.shape[1], 2), dtype=np.float32)
+        for row, plan in zip(sparse, plans):
+            row[:len(plan.sparse)] = plan.sparse
+        self.sparse[env_ids] = torch.as_tensor(sparse, device=self.device)
+        self.base_goal_xy[env_ids] = torch.as_tensor(
+            np.stack([p.base_goal_xy for p in plans]), dtype=self.base_goal_xy.dtype, device=self.device,
+        )
+        self.final_frame[env_ids] = torch.tensor([p.hold_end_frame for p in plans], device=self.device)
         self.contacts.reset(env_ids)
         self.steps[env_ids] = 0
         self.start_step[env_ids] = -1

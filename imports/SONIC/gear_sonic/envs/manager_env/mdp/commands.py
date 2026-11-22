@@ -3736,7 +3736,7 @@ class TrackingCommand(CommandTerm):
         self.sparse_command_state.reset(env_ids)
 
     def get_sparse_policy_commands(self):
-        """Online dx to the reference pelvis 0.3 seconds ahead; keep offline dyaw.
+        """Online dx to the reference pelvis 0.5 seconds ahead; keep offline dyaw.
 
         Use XY distance in meters from the actual pelvis, capped at 0.15.
         Clamp the lookahead to the motion's last frame. Loaded-motion access

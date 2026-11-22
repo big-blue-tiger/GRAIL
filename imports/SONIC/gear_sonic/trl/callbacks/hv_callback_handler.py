@@ -17,6 +17,7 @@ class HVCallbackHandler(TrainerCallback):
         self.lr_scheduler = lr_scheduler
         self.train_dataloader = None
         self.eval_dataloader = None
+        self.carry_reward_value = None
         self.env = env
         self.accelerator = accelerator
         if not any(isinstance(cb, DefaultFlowCallback) for cb in self.callbacks):
@@ -140,6 +141,7 @@ class HVCallbackHandler(TrainerCallback):
                 eval_dataloader=self.eval_dataloader,
                 env=self.env,
                 accelerator=self.accelerator,
+                carry_reward_value=self.carry_reward_value,
                 **kwargs,
             )
             # A Callback can skip the return of `control` if it doesn't change it.

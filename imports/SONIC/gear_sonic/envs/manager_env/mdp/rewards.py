@@ -487,11 +487,12 @@ def feet_heading_excess(
     env: ManagerBasedRLEnv, command_name: str,
     min_angle: float = math.pi / 12, ref_margin: float = math.pi / 36, std: float = math.pi / 9,
 ) -> torch.Tensor:
-    """Squared excess foot yaw relative to pelvis; return a cost for a negative weight.
+    """Squared excess signed reference-heading error; use a negative weight.
 
-    Angles are radians (defaults: 15/5/20 degrees). Reference and simulated
-    forward axes are projected onto world XY independently. Applies to both
-    feet throughout the episode, without contact or GRAIL-phase gating.
+    Compare each foot's signed yaw relative to its own pelvis, with a wrapped
+    error and ``ref_margin`` deadband (default 5 degrees, std 20 degrees).
+    ``min_angle`` is accepted for legacy configs but no longer widens the
+    deadband. Applies throughout the episode, without contact or phase gating.
     """
     if min_angle < 0 or ref_margin < 0 or std <= 0:
         raise ValueError("Expected nonnegative angle allowances and positive std")
@@ -506,12 +507,13 @@ def feet_heading_excess(
         forward = quat_apply(quat, forward)
         yaw = torch.atan2(forward[..., 1], forward[..., 0])
         relative = yaw[:, 1:] - yaw[:, :1]
-        return torch.atan2(relative.sin(), relative.cos()).abs()
+        return torch.atan2(relative.sin(), relative.cos())
 
     actual = angles(command.robot_body_quat_w[:, ids])
     reference = angles(command.body_quat_w[:, ids])
-    allowed = (reference + ref_margin).clamp_min(min_angle)
-    return ((actual - allowed).clamp_min(0.0) / std).square().mean(dim=-1)
+    error = actual - reference
+    error = torch.atan2(error.sin(), error.cos()).abs()
+    return ((error - ref_margin).clamp_min(0.0) / std).square().mean(dim=-1)
 
 
 def _gate_tracking_during_grail(command, reward, gate_during_grail):
