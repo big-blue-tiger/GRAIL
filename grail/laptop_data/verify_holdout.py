@@ -34,7 +34,8 @@ def read_training_run(checkpoint):
     schedule = algorithm["ppo_bc_loss_schedule"]
     cutoff = contract["bc_end_iteration"]
     if (algorithm["actor_learning_rate"] <= 0. or algorithm["critic_learning_rate"] <= 0.
-            or not schedule["enabled"] or schedule["bc_min_coef"] != 0.
+            or not schedule["enabled"] or schedule["bc_min_coef"] != 0.05
+            or contract.get("bc_min_coef") != schedule["bc_min_coef"] or not schedule.get("interpolate_to_min")
             or cutoff != schedule["end_iteration"] or not 0 < cutoff <= 3000):
         raise ValueError("The actor and critic must train with a valid BC decay")
     return contract, config, counts
@@ -58,8 +59,8 @@ def verify_training_bundle(checkpoint, seed, cases):
     contract, config, counts = read_training_run(checkpoint)
     cutoff = contract["bc_end_iteration"]
     if contract["total_iterations"] <= cutoff:
-        raise ValueError("The final run must continue with pure PPO after BC decay")
-    same_training = ("base_sha256", "reference_manifest_sha256", "bc_end_iteration")
+        raise ValueError("The final run must continue after BC reaches 0.05")
+    same_training = ("base_sha256", "reference_manifest_sha256", "bc_end_iteration", "bc_min_coef")
     lineage = []
     seen = set()
     node, node_contract, node_config = checkpoint, contract, config
@@ -98,6 +99,7 @@ def verify_training_bundle(checkpoint, seed, cases):
         "num_envs": contract["num_envs"],
         "total_iterations": contract["total_iterations"],
         "bc_end_iteration": cutoff,
+        "bc_min_coef": contract["bc_min_coef"],
         "audited_holdout_design_present": design_path.is_file(),
         "training_lineage": list(reversed(lineage)),
     }
@@ -260,7 +262,7 @@ def verify_holdout(directory, checkpoint):
     iteration = report.get("checkpoint_iteration")
     if "physical_hand_opening" in contract or iteration is not None:
         if type(iteration) is not int or not source["bc_end_iteration"] < iteration <= source["total_iterations"]:
-            raise ValueError("The evaluated checkpoint must contain updates after BC reached zero")
+            raise ValueError("The evaluated checkpoint must contain updates after BC reached its floor")
     single_stroke = report.get("closing_sequence") == "single_stroke"
     expected = {(asset, case) for asset in ASSETS for case in range(CASES_PER_ASSET)}
     seen = set()

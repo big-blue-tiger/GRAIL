@@ -86,7 +86,8 @@ algo:
       enabled: false
     ppo_bc_loss_schedule:
       enabled: true
-      bc_min_coef: 0.
+      bc_min_coef: 0.05
+      interpolate_to_min: true
       end_iteration: 2000
     actor:
       has_aux_loss: false

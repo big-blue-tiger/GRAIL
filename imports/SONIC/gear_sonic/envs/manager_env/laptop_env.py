@@ -281,7 +281,8 @@ class LaptopWrapper(ManagerEnvWrapper):
             pregrasp_pose=dict(root_wxyz=row[58:65], body_rad=dict(zip(task.body_names, row[:29])),
                                finger_travel=row[67:69]),
             references=bank.provenance, reference_manifest_sha256=bank.manifest_sha256,
-            bc_end_iteration=int(config.algo.config.ppo_bc_loss_schedule.end_iteration))
+            bc_end_iteration=int(config.algo.config.ppo_bc_loss_schedule.end_iteration),
+            bc_min_coef=float(config.algo.config.ppo_bc_loss_schedule.bc_min_coef))
         if task.single_stroke:
             spec["withdrawal_grace_s"] = WITHDRAWAL_GRACE_S
             spec["physical_hand_opening"] = dict(

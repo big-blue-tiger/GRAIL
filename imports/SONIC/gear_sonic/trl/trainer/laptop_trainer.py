@@ -42,8 +42,10 @@ class LaptopTrainer(TRLAuxLossPPOTrainer):
 
     def _train_rollout_mode(self):
         super()._train_rollout_mode()
-        if self.ppo_bc_min_coef != 0 or not 0 < self.ppo_bc_end_iteration <= 3000:
-            raise ValueError("Laptop BC requires a zero minimum and decay by iteration 3000")
+        if (not self.ppo_bc_loss_schedule_enabled or self.ppo_bc_min_coef != 0.05
+                or not self.ppo_bc_interpolate_to_min or self.ppo_bc_end_iteration is None
+                or not 0 < self.ppo_bc_end_iteration <= 3000):
+            raise ValueError("Laptop BC requires linear decay to 0.05 by iteration 3000")
         if not 0 < float(self.config.get("laptop_reset_bc_weight", 1.)) < float("inf"):
             raise ValueError("Laptop reset BC weight must be finite and positive")
         for name in ("laptop_high_angle_bc_weight", "laptop_right_close_bc_weight", "laptop_right_transfer_open_bc_weight"):

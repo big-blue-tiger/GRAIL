@@ -57,6 +57,7 @@ class TRLAuxLossPPOTrainer(TRLPPOTrainer):
         schedule_cfg = self.config.get("ppo_bc_loss_schedule", {})
         self.ppo_bc_loss_schedule_enabled = bool(schedule_cfg.get("enabled", False))
         self.ppo_bc_min_coef = float(schedule_cfg.get("bc_min_coef", 0.1))
+        self.ppo_bc_interpolate_to_min = bool(schedule_cfg.get("interpolate_to_min", False))
         self.ppo_bc_decay_fraction = float(schedule_cfg.get("bc_decay_fraction", 0.5))
         self.ppo_bc_end_iteration = schedule_cfg.get("end_iteration", None)
         if self.ppo_bc_end_iteration is not None:
@@ -201,7 +202,12 @@ class TRLAuxLossPPOTrainer(TRLPPOTrainer):
             if total_iterations <= 0:
                 raise ValueError("num_total_batches must be positive for PPO/BC loss scheduling")
             decay_iterations = total_iterations * self.ppo_bc_decay_fraction
-        bc_coef = max(self.ppo_bc_min_coef, 1.0 - iteration / decay_iterations)
+        if self.ppo_bc_interpolate_to_min:
+            # Reach the floor at the configured iteration, then keep it.
+            remaining = 1.0 - min(1.0, max(0.0, iteration / decay_iterations))
+            bc_coef = self.ppo_bc_min_coef + (1.0 - self.ppo_bc_min_coef) * remaining
+        else:
+            bc_coef = max(self.ppo_bc_min_coef, 1.0 - iteration / decay_iterations)
         ppo_coef = 1.0 - bc_coef
         return ppo_coef, bc_coef
 
