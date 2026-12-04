@@ -234,6 +234,8 @@ if __name__ == "__main__":
                 audit_sha256=digest(Path(__file__)), **metrics)
             with tempfile.NamedTemporaryFile(dir=path, prefix=".hand-clearance-", mode="w", delete=False) as audit:
                 json.dump(result, audit, indent=2, allow_nan=False)
-            Path(audit.name).replace(path/"hand_table_clearance.json")
+            audit_path = Path(audit.name)
+            audit_path.chmod(0o644)
+            audit_path.replace(path/"hand_table_clearance.json")
         if args.refill_dir and metrics["first_left_sustained_s"] is not None:
             refine(path,args.refill_dir.resolve()/path.name,robot,links,args.usd,metrics)
