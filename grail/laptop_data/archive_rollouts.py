@@ -1,15 +1,17 @@
-"""Archive independent Isaac laptop rollouts as 15 fps videos and measured traces."""
+"""Archive independent Isaac laptop rollouts with native 15 fps RTX rendering."""
 import argparse
 from datetime import date
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from grail.laptop_data.inspect_policy import inspect_episode
-from grail.laptop_data.replay import render
 
 
 def digest(path):
@@ -17,7 +19,57 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def publish(directory, usd_dir, output, day, task, description, version):
+def select_vulkan_gpu(environment):
+    """Prefer the enumerated Vulkan device with the most available memory."""
+    try:
+        summary = subprocess.check_output(["vulkaninfo", "--summary"], env=environment,
+                                          stderr=subprocess.DEVNULL, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    candidates = []
+    for match in re.finditer(r"^GPU(\d+):\s*\n(.*?)(?=^GPU\d+:|\Z)", summary, re.MULTILINE | re.DOTALL):
+        uuid = re.search(r"deviceUUID\s*=\s*([\da-fA-F-]+)", match[2])
+        if uuid is None:
+            continue
+        try:
+            memory = subprocess.check_output(["nvidia-smi", "-i", f"GPU-{uuid[1]}", "--query-gpu=memory.free",
+                                             "--format=csv,noheader,nounits"], env=environment,
+                                             stderr=subprocess.DEVNULL, text=True, timeout=5)
+            candidates.append((int(memory.strip()), int(match[1])))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return max(candidates, key=lambda item: item[0])[1] if candidates else 0
+
+
+def render_native(trace, usd_dir, gpu):
+    import cv2
+
+    environment = os.environ.copy()
+    # CUDA and Kit use different ordinals, so don't inherit the training CUDA mask.
+    environment.pop("CUDA_VISIBLE_DEVICES", None)
+    with TemporaryDirectory(prefix=".isaac-rtx-", dir=trace.parent) as runtime:
+        environment["XDG_RUNTIME_DIR"] = runtime
+        if gpu is None:
+            gpu = select_vulkan_gpu(environment)
+        subprocess.run([sys.executable, "-m", "grail.laptop_data.replay", str(trace), "--usd-dir", str(usd_dir),
+                        "--gpu", str(gpu), "--disable-ngx", "--render-hz", "15"], env=environment, check=True)
+    movie = trace.with_name(trace.stem + "_15hz_views.mp4")
+    reader = cv2.VideoCapture(str(movie))
+    try:
+        ok, image = reader.read()
+        fps = reader.get(cv2.CAP_PROP_FPS)
+        frames = int(reader.get(cv2.CAP_PROP_FRAME_COUNT))
+        if not ok or image.max() == 0 or abs(fps - 15.) > .01 or frames < 2:
+            raise ValueError(f"Invalid native Isaac Sim video for {trace}")
+        renderer = dict(engine="NVIDIA Isaac Sim", graphics_api="Vulkan", capture="Omniverse Replicator RGB",
+                        motion_source="Recorded Isaac Sim policy rollout", resolution_px=[image.shape[1], image.shape[0]],
+                        frames=frames, sha256=digest(movie))
+    finally:
+        reader.release()
+    return movie, renderer
+
+
+def publish(directory, usd_dir, output, day, task, description, version, gpu=None):
     report_path = directory / "evaluation.json"
     report = json.loads(report_path.read_text())
     if (not report.get("checkpoint") or report["scene_check"] or report["demonstrations_loaded"]
@@ -52,21 +104,20 @@ def publish(directory, usd_dir, output, day, task, description, version):
                         video=video_name, video_fps=15, npz_sha256=digest(trace),
                         source_evaluation=os.path.relpath(report_path, output))
         recorded = output / report_name
-        if recorded.exists() and json.loads(recorded.read_text()) != metadata:
+        previous = json.loads(recorded.read_text()) if recorded.exists() else None
+        renderer = previous.pop("video_renderer", {}) if previous is not None else {}
+        if previous is not None and previous != metadata:
             raise FileExistsError(f"Archive version already describes a different evaluation: {recorded}")
 
-        with TemporaryDirectory(prefix=".laptop-rollout-", dir=output) as pending:
-            stage = Path(pending)
-            # Render from the archived trace so a stale preview cannot override it.
-            ready = (recorded.is_file() and (output / video_name).is_file()
-                     and (output / trace_name).is_file() and digest(output / trace_name) == metadata["npz_sha256"])
-            if not ready:
+        ready = (renderer.get("capture") == "Omniverse Replicator RGB" and (output / video_name).is_file()
+                 and (output / trace_name).is_file() and digest(output / trace_name) == metadata["npz_sha256"]
+                 and digest(output / video_name) == renderer.get("sha256"))
+        if not ready:
+            with TemporaryDirectory(prefix=".laptop-rollout-", dir=output) as pending:
+                stage = Path(pending)
                 archived_trace = stage / trace_name
                 shutil.copy2(trace, archived_trace)
-                render(archived_trace, usd_dir, cpu=True, render_hz=15)
-                movie = archived_trace.with_name(archived_trace.stem + "_cpu_15hz_views.mp4")
-                if movie.stat().st_size == 0:
-                    raise ValueError(f"Replay did not write a video for {trace}")
+                movie, metadata["video_renderer"] = render_native(archived_trace, usd_dir, gpu)
                 archived_trace.replace(output / trace_name)
                 movie.replace(output / video_name)
                 meta_file = stage / report_name
@@ -87,8 +138,9 @@ if __name__ == "__main__":
     parser.add_argument("--task", required=True, choices=("close_only", "walk_close"))
     parser.add_argument("--description", required=True)
     parser.add_argument("--version", required=True, type=int)
+    parser.add_argument("--gpu", type=int, help="Isaac Sim Vulkan GPU index (default selects an available GPU)")
     args = parser.parse_args()
     if Path(args.description).name != args.description or not args.description.strip() or args.version < 1:
         parser.error("Use a descriptive filename segment and a positive version")
     publish(args.directory.resolve(), args.usd_dir.resolve(), args.output.resolve(), args.date,
-            args.task, args.description, args.version)
+            args.task, args.description, args.version, args.gpu)
