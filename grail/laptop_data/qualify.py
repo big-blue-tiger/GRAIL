@@ -91,8 +91,11 @@ def assess(path, args):
         dt = np.diff(t[planted_frame:])
         velocity = np.diff(np.rad2deg(ref["dof"][planted_frame:, upper]), axis=0) / dt[:, None]
         acceleration = np.diff(velocity, axis=0) / (.5 * (dt[:-1] + dt[1:]))[:, None]
+        operation = pre - planted_frame
         metrics.update(upper_peak_deg_s=float(abs(velocity).max(initial=0.)),
-                       upper_peak_deg_s2=float(abs(acceleration).max(initial=0.)))
+                       upper_peak_deg_s2=float(abs(acceleration).max(initial=0.)),
+                       operation_upper_peak_deg_s=float(abs(velocity[operation:]).max(initial=0.)),
+                       operation_upper_peak_deg_s2=float(abs(acceleration[operation:]).max(initial=0.)))
         with np.load(trace_path) as trace:
             fps = float(trace["fps"])
             angle = np.rad2deg(trace["hinge_angle_rad"])
