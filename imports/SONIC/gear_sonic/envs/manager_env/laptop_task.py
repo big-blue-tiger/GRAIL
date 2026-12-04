@@ -56,6 +56,7 @@ class ReferenceBank:
         grasp_gates, transfer_gates, close_gates = [], [], []
         base_poses, lid_angles = [], []
         measured_lid = []
+        measured_tips = []
         walk_stop_frames = []
         length = 0
         self.provenance = []
@@ -140,6 +141,13 @@ class ReferenceBank:
                                 raise ValueError(f"Invalid measured hinge timeline in {fixture}")
                             sampled = np.interp(t, clock, lid)
                             measured_lid.append(np.column_stack((sampled, np.gradient(sampled, t))))
+                            rotation = Rotation.from_quat(contact["lid_quat_xyzw"]).as_matrix()
+                            relative = contact["right_distal_origins"] - contact["grasp_xyz"][:, None]
+                            tips = np.einsum("tni,tij->tnj", relative, rotation).reshape(len(clock), 9)
+                            if not np.isfinite(tips).all():
+                                raise ValueError(f"Invalid measured grasp approach in {fixture}")
+                            measured_tips.append(np.stack([np.interp(t, clock, component) for component in tips.T],
+                                                          axis=1).reshape(len(t), 3, 3))
                     contact_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
                     if expected_traces.get(file) and expected_traces[file]!=contact_hash:
                         raise ValueError(f"Measured reset evidence changed after qualification at {fixture}")
@@ -190,6 +198,7 @@ class ReferenceBank:
         self.rows = torch.as_tensor(np.concatenate(records), device=device, dtype=torch.float32)
         if track_stroke_tempo:
             self.measured_lid = torch.as_tensor(np.concatenate(measured_lid), device=device, dtype=torch.float32)
+            self.measured_tips = torch.as_tensor(np.concatenate(measured_tips), device=device, dtype=torch.float32)
         if track_laptop:
             self.lid_angles = torch.as_tensor(np.concatenate(lid_angles), device=device, dtype=torch.float32)
             self.base_poses = torch.as_tensor(np.concatenate(base_poses), device=device, dtype=torch.float32)
@@ -437,6 +446,7 @@ class LaptopTask(CommandTerm):
         if self.pose_completion_reward:
             self.completion_steps = torch.zeros_like(self.held)
             self.completion_awarded = torch.zeros_like(self.ever_grasped)
+            self.pose_grasp_delay = torch.zeros_like(self.start_angle)
             self.opened_after_withdrawal = torch.zeros_like(self.ever_grasped)
             self.previous_right_closed = torch.zeros_like(self.ever_grasped)
             self.air_open_started = torch.zeros_like(self.ever_grasped)
@@ -625,6 +635,7 @@ class LaptopTask(CommandTerm):
         if self.pose_completion_reward:
             self.completion_steps[ids] = 0
             self.completion_awarded[ids] = False
+            self.pose_grasp_delay[ids] = 0.
         self.gripping_palm_normal[ids] = 0.
         self.recontact_angle[ids] = 0.
         self.pair_progress[ids] = 0.
@@ -908,10 +919,27 @@ class LaptopTask(CommandTerm):
             if self.bank is not None:
                 bank, sample = self.bank, self.sample
                 elapsed = (step - self.reset_step) * self._env.step_dt
-                frame = bank.offset[sample] + self.start_frame + (elapsed * bank.rate[sample]).round().long()
-                self.pose_reference_row = torch.minimum(frame, bank.last[sample])
+                elapsed_frames = elapsed * bank.rate[sample]
+                last = bank.last[sample] - bank.offset[sample]
+                delay, horizon = self.pose_grasp_delay, last
+                if self.sync_teacher:
+                    # Keep the reference before the stroke until real opposition. From the
+                    # first pinch, retain its delay and replay the measured pace without jumps.
+                    self.pose_grasp_delay = torch.where(self.new_pinch, self.teacher_delay, self.pose_grasp_delay)
+                    delay = torch.where(self.ever_grasped, self.pose_grasp_delay, self.teacher_delay)
+                    horizon = torch.where(self.ever_grasped, last, self.teacher_horizon)
+                frame = reference_frame(self.start_frame, elapsed_frames, delay, horizon)
+                self.pose_reference_row = bank.offset[sample] + frame
+                self.pose_reference_paused = frame == horizon
                 reference_time = (bank.last[sample] - bank.offset[sample] - self.start_frame) / bank.rate[sample]
                 self.completion_ready = self.completion_ready & (elapsed >= reference_time + COMPLETION_SETTLE_S)
+                if self.shape_pregrasp:
+                    target = bank.measured_tips[self.pose_reference_row]
+                    tip_error = (origins - target).norm(dim=-1).amax(dim=-1)
+                    local_error = (tip_error / .065).clamp(max=2.).square()
+                    unexpected_load = .15 * (self.unintended_load - .12).clamp(0., 40.)
+                    self.pregrasp_tracking_cost = (self.near & valid & ~self.ever_grasped) * (
+                        .9 * local_error + unexpected_load)
             self.new_completion = self.completion_ready & ~self.completion_awarded
             self.completion_awarded |= self.completion_ready
             self.metrics["settled_after_open"] = self.settled_after_open.float()
@@ -1088,7 +1116,10 @@ def task_reward(env):
         if t.manipulation_arm_speed_weight:
             arm_cost = manipulating * t.manipulation_arm_speed_weight * manipulation_arm_speed_cost(
                 r.joint_vel[:, t.manipulation_arm_joint_ids])
-        return (t.new_completion / env.step_dt - tilt - arm_cost
+        premature_cost = 0.
+        if t.shape_pregrasp:
+            premature_cost = (t.premature_closure | t.premature_opening) / env.step_dt
+        return (t.new_completion / env.step_dt - premature_cost - tilt - arm_cost
                 - 12. * t.base_shift - 4. * (1. - t.base_up) - 15. * (~t.standing) - 8. * t.used_left)
     table_force = env.scene["table_to_robot_contact_sensor"].data.force_matrix_w.norm(dim=-1).sum((1,2))
     foot_speed = t.robot.data.body_lin_vel_w[:, t.foot_ids, :2].norm(dim=-1)
@@ -1234,11 +1265,11 @@ def single_stroke_tracking_reward(env):
         return torch.zeros_like(t.start_angle)
     r = t.robot.data
     target = t.bank.rows[t.pose_reference_row]
-    held_target = t.pose_reference_row == t.bank.last[t.sample]
-    target[:, 29:58] = target[:, 29:58].masked_fill(held_target[:, None], 0.)
-    return single_stroke_pose_score(r.joint_pos[:, t.body_ids], r.joint_vel[:, t.body_ids],
-                                    r.root_pos_w - env.scene.env_origins, r.root_quat_w, target,
-                                    t.standing & t.supported & ~t.used_left)
+    target[:, 29:58] = target[:, 29:58].masked_fill(t.pose_reference_paused[:, None], 0.)
+    score = single_stroke_pose_score(r.joint_pos[:, t.body_ids], r.joint_vel[:, t.body_ids],
+                                     r.root_pos_w - env.scene.env_origins, r.root_quat_w, target,
+                                     t.standing & t.supported & ~t.used_left)
+    return score - t.pregrasp_tracking_cost if t.shape_pregrasp else score
 
 
 def single_stroke_tempo_penalty(env):
