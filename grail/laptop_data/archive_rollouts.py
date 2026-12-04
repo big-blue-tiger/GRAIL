@@ -33,8 +33,9 @@ def publish(directory, usd_dir, output, day, task, description, version):
             raise ValueError(f"Unexpected trace name for {asset} case {case}")
         metrics = inspect_episode(trace, episode, plot=False)
         peak = metrics.get("peak_right_arm_joint_speed_deg_s")
-        # Prefer measured opening and then the least abrupt successful motion.
-        key = (metrics.get("air_open_s") is None, float("inf") if peak is None else peak, case)
+        # Prefer a measured open and settled hand before comparing arm speed.
+        unsettled = "settled_after_open_s" in metrics and metrics["settled_after_open_s"] is None
+        key = (metrics.get("air_open_s") is None, unsettled, float("inf") if peak is None else peak, case)
         if asset not in candidates or key < candidates[asset][0]:
             candidates[asset] = (key, trace, episode, metrics)
 
