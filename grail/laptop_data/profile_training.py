@@ -22,7 +22,7 @@ def profile(args):
     log_path = args.out / "stdout.log"
     decay = args.iterations // 2
     cmd = [sys.executable, "gear_sonic/train_agent_trl.py",
-           "+exp=manager/universal_token/distill/laptop_close_only", f"num_envs={args.num_envs}",
+           f"+exp=manager/universal_token/distill/{args.experiment}", f"num_envs={args.num_envs}",
            f"algo.config.num_learning_iterations={args.iterations}",
            f"algo.config.ppo_bc_loss_schedule.end_iteration={decay}",
            "algo.config.actor_learning_rate=0.0", "algo.config.critic_learning_rate=0.0",
@@ -40,7 +40,7 @@ def profile(args):
             time.sleep(.5)
     output = log_path.read_text(errors="replace")
     seconds = [float(x) for x in re.findall(r"Iteration time:\s*([\d.]+)s",output)]
-    result = dict(gpu=args.gpu, num_envs=args.num_envs, reference=str(args.reference_dir),
+    result = dict(experiment=args.experiment, gpu=args.gpu, num_envs=args.num_envs, reference=str(args.reference_dir),
                   code_sha=env.get("LAPTOP_CODE_SHA"), command=cmd, exit_code=process.returncode,
                   baseline_mib=baseline, peak_device_used_mib=peak, peak_above_baseline_mib=peak-baseline,
                   sampling_seconds=.5, seconds_per_iteration=seconds, bc_end=decay)
@@ -56,6 +56,8 @@ def profile(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--experiment", choices=("laptop_close_only", "laptop_walk_close"),
+                        default="laptop_close_only")
     parser.add_argument("--gpu",type=int,required=True)
     parser.add_argument("--num-envs",type=int,required=True)
     parser.add_argument("--iterations",type=int,default=8)
