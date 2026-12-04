@@ -22,7 +22,7 @@ from gear_sonic.utils.laptop_rewards import (
     LOADED_PAD_ORIGINS, OPEN_PAD_ORIGINS, PRESS_PAD_ORIGINS,
     closed_handoff_cost, first_stroke_brake_cost, first_stroke_speed_envelope_cost,
     handoff_nonpad_cost, lid_reopening_cost,
-    motion_quality, pelvis_tilt_cost,
+    manipulation_arm_speed_cost, motion_quality, pelvis_tilt_cost,
     outer_pad_pair_alignment, outer_pad_seating_score, palm_up_turn_score, pregrasp_pose_potential, reference_frame,
     reference_tracking, transfer_reference_gate, walk_overspeed_cost, walk_velocity_score,
     withdrawal_clearance_cost,
@@ -321,6 +321,15 @@ class LaptopTask(CommandTerm):
         self.manipulation_tilt_penalty = float(env.cfg.config.get("laptop_manipulation_tilt_penalty", 0.))
         if not 0. <= self.manipulation_tilt_penalty < math.inf:
             raise ValueError("The manipulation tilt penalty must be finite and nonnegative")
+        self.manipulation_arm_speed_weight = float(env.cfg.config.get("laptop_manipulation_arm_speed_weight", 0.))
+        if (not 0. <= self.manipulation_arm_speed_weight < math.inf
+                or (self.manipulation_arm_speed_weight and not self.single_stroke)):
+            raise ValueError("The arm speed penalty requires single-stroke closing and a finite, nonnegative weight")
+        if self.reference_rewards or self.manipulation_arm_speed_weight:
+            self.right_arm_indices = [i for i, name in enumerate(self.body_names)
+                                      if name.startswith(("right_shoulder", "right_elbow", "right_wrist"))]
+        if self.manipulation_arm_speed_weight:
+            self.manipulation_arm_joint_ids = self.body_ids[self.right_arm_indices]
         self.walk_tilt_penalty = float(env.cfg.config.get("laptop_walk_tilt_penalty", 0.))
         if not 0. <= self.walk_tilt_penalty < math.inf or (self.walk_tilt_penalty and self.mode != "walk_close"):
             raise ValueError("The walk tilt penalty requires walk-close and a finite, nonnegative weight")
@@ -396,8 +405,6 @@ class LaptopTask(CommandTerm):
             self.previous_joint = self.grip.new_zeros((self.num_envs, len(self.body_ids)))
             self.previous_distance = torch.zeros_like(self.grip)
             self.reward_history_valid = torch.zeros_like(self.ever_grasped)
-            self.right_arm_indices = [i for i, name in enumerate(self.body_names)
-                                      if name.startswith(("right_shoulder", "right_elbow", "right_wrist"))]
         self.clear_steps = torch.zeros_like(self.held)
         self.released = torch.zeros_like(self.ever_grasped)
         self.second_press = torch.zeros_like(self.ever_grasped)
@@ -1116,6 +1123,12 @@ def task_reward(env):
                                  ((q - CLOSE_ANGLE) / math.radians(45.)).clamp(0., 1.))
         fast_lid = ((torch.rad2deg(-inward) - speed_limit) / 45.).clamp(0., 2.).square()
         reopen = ((q - t.best_angle - math.radians(3.)) / math.radians(12.)).clamp(0., 2.).square()
+        arm_speed_penalty = 0.
+        if t.manipulation_arm_speed_weight:
+            manipulating = t.near | t.ever_grasped
+            joint_velocity = t.robot.data.joint_vel[:, t.manipulation_arm_joint_ids]
+            arm_speed_penalty = (t.manipulation_arm_speed_weight * manipulating
+                                 * manipulation_arm_speed_cost(joint_velocity))
         walk_pace = 0.
         if t.mode == "walk_close":
             root = t.robot.data.root_pos_w[:, :2]
@@ -1132,7 +1145,7 @@ def task_reward(env):
                 + .6 * (t.pinch & ~near_closed) + retreating * hand_clear
                 + (40. * t.progress + 6. * t.new_held_close + 2. * air_open) / env.step_dt
                 + (2. + flat) * building_hold - t.ever_grasped * (fast_lid + 1.2 * reopen)
-                - tilt_penalty - 12. * t.base_shift - 4. * (1. - t.base_up)
+                - tilt_penalty - arm_speed_penalty - 12. * t.base_shift - 4. * (1. - t.base_up)
                 - 15. * (~t.standing) - 8. * t.used_left)
     return (pregrasp*approach
             +pregrasp_progress +pinch_bonus +transfer_reward

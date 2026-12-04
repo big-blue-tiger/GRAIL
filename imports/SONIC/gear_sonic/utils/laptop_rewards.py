@@ -71,6 +71,13 @@ def pelvis_tilt_cost(up_z, deadband_deg=10., full_cost_deg=30.):
     return ((deadband - up_z) / scale).clamp(0., 2.).square()
 
 
+def manipulation_arm_speed_cost(joint_velocity):
+    """Charge right-arm bursts above the qualified manipulation pace."""
+    peak = joint_velocity.abs().amax(dim=-1)
+    comfortable_speed = math.radians(180.)
+    return ((peak - comfortable_speed) / comfortable_speed).clamp(0., 3.).square()
+
+
 def reference_tracking(
     joint, joint_velocity, root_pose, base_pose, angle, target_body, target_base,
     target_angle, right_arm_indices, returning, grasped, awaiting_pad_contact, valid,
