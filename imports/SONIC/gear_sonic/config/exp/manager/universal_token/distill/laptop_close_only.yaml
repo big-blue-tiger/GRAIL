@@ -1,0 +1,82 @@
+# @package _global_
+defaults:
+  - /exp/manager/universal_token/distill/robocasa_carry_table
+  - _self_
+
+exp_var: laptop_close_only
+experiment_name: ${exp_var}
+project_name: laptop_grasp
+experiment_dir: /home/GRAIL/outputs/laptop_grasp_model/close_only/${timestamp}_${oc.env:LAPTOP_CODE_SHA,local}_bc${algo.config.ppo_bc_loss_schedule.end_iteration}
+num_envs: 512
+use_wandb: false
+headless: true
+fork_resume: true
+motion_shard_by_rank: false
+trainer:
+  _target_: gear_sonic.trl.trainer.laptop_trainer.LaptopTrainer
+callbacks:
+  model_save:
+    save_frequency: 250
+
+manager_env:
+  _target_: gear_sonic.envs.manager_env.laptop_env.LaptopEnvCfg
+  config:
+    laptop_mode: close_only
+    laptop_independent: false
+    laptop_assets: ["00015"]
+    laptop_usd_dir: ${oc.env:LAPTOP_USD_DIR,/home/GRAIL/data/laptop_grasp_data/close_only/20261203_0c85640_source-friction-bench/usd}
+    reference_directory: ${oc.env:LAPTOP_REFERENCE_DIR,/home/GRAIL/data/laptop_grasp_data/close_only/selected}
+    pregrasp_pose: null
+    add_object: false
+    add_table: true
+    enable_robot_table_contact_sensors: false
+    enable_hand_body_contact_sensors: false
+    table_size: [.60, 1.30, .04]
+    table_position: [.14, 0.0, .73]
+    table_usd_path: null
+    table_edge: "-X"
+    episode_length_s: 13.0
+    env_spacing: 4.0
+    gpu_collision_stack_size_exp: 26
+    action_transform_active_encoders: [g1]
+    finger_primitive:
+      primitive_action_map:
+        left:
+          mode: discrete
+          discrete: true
+        right:
+          mode: discrete
+          discrete: true
+    train_only_events: []
+
+algo:
+  config:
+    num_learning_iterations: 2250
+    num_mini_batches: 4
+    num_learning_epochs: 3
+    save_interval: 100
+    carry_reward_value: false
+    use_dagger: false
+    decoder_distill: false
+    compute_aux_loss: true
+    clean_teacher_obs_keys: []
+    init_at_random_ep_len: false
+    teacher_checkpoint: null
+    laptop_bc_scale: 10.
+    eval_frequency: 100000
+    teacher_termination_loss_override:
+      enabled: false
+    termination_threshold_schedule:
+      enabled: false
+    first_frame_reset_schedule:
+      enabled: false
+    ppo_bc_loss_schedule:
+      enabled: true
+      bc_min_coef: 0.
+      end_iteration: 1000
+    actor:
+      has_aux_loss: false
+      backbone:
+        module_config_dict:
+          privileged_input_dim: 29
+          latent_normalization: none

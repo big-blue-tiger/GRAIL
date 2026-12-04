@@ -21,7 +21,6 @@ import sys
 import tempfile
 import types
 
-import joblib
 import numpy as np
 from scipy.ndimage import median_filter
 from scipy.spatial.transform import Rotation
@@ -245,6 +244,8 @@ def sample_start(qpos, meta, rng):
 
 
 def build_constraint(args, path, key, motion, name, qpos, source_frame, kinematics):
+    import joblib
+
     skeleton, converter, to_axis_angle, _ = kinematics
     destination = Path(f"{name}.json")
     server_data = args.server_data_dir
@@ -377,6 +378,7 @@ def json_text(value):
 
 def process_file(task):
     """One worker owns each PKL and its uniquely preflighted diagnostic paths."""
+    import joblib
     import torch
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
@@ -448,6 +450,8 @@ def process_file(task):
 
 def preflight(files, args):
     """Reserve all paths before starting workers; bad files remain batch failures."""
+    import joblib
+
     tasks, failures = [], []
     paths = {args.output_dir / p for p in ("manifest.json", "generate_commands.sh", "failures.json")}
     for path in files:

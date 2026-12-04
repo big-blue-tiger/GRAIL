@@ -87,6 +87,9 @@ class EvalResidualTransition:
         ):
             return torch.ones(env.num_envs, device=device)
         command = env.motion_command
+        if command is None:
+            # Direct-latent scenes without a motion library have no transition interval.
+            return torch.ones(env.num_envs, device=device)
         keys = command.motion_lib.curr_motion_keys
         # The motion library replaces this array when it reloads motions.
         if keys is not self._keys:

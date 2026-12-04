@@ -1,0 +1,173 @@
+"""Isaac scene and observation groups shared by training and no-reference inference."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import isaaclab.sim as sim
+from isaaclab.assets import ArticulationCfg
+from isaaclab.envs import mdp
+from isaaclab.managers import ObservationGroupCfg, ObservationTermCfg, RewardTermCfg, TerminationTermCfg
+from isaaclab.sensors import ContactSensorCfg, FrameTransformerCfg
+from isaaclab.utils import configclass
+
+from gear_sonic.envs.manager_env.laptop_task import (
+    LaptopCommandCfg, TIP_LINKS, laptop_state, task_done, task_reward, teacher_obs,
+)
+from gear_sonic.envs.manager_env.modular_tracking_env_cfg import ModularTrackingEnvCfg
+from gear_sonic.envs.wrapper.manager_env_wrapper import ManagerEnvWrapper
+
+
+@configclass
+class SceneObservation(ObservationGroupCfg):
+    scene = ObservationTermCfg(func=laptop_state)
+    enable_corruption = False
+
+
+@configclass
+class ValueObservation(SceneObservation):
+    joint_pos = ObservationTermCfg(func=mdp.joint_pos_rel)
+    joint_vel = ObservationTermCfg(func=mdp.joint_vel_rel)
+    gravity = ObservationTermCfg(func=mdp.projected_gravity)
+    angular_velocity = ObservationTermCfg(func=mdp.base_ang_vel)
+    linear_velocity = ObservationTermCfg(func=mdp.base_lin_vel)
+
+
+@configclass
+class TeacherObservation(ObservationGroupCfg):
+    frames_and_hands = ObservationTermCfg(func=teacher_obs)
+    enable_corruption = False
+
+
+@configclass
+class LaptopRewards:
+    close = RewardTermCfg(func=task_reward, weight=1.)
+    action_rate = RewardTermCfg(func=mdp.action_rate_l2, weight=-.075)
+    joint_acceleration = RewardTermCfg(func=mdp.joint_acc_l2, weight=-5.e-7)
+
+
+@configclass
+class LaptopTerminations:
+    time_out = TerminationTermCfg(func=mdp.time_out, time_out=True)
+    task = TerminationTermCfg(func=task_done)
+
+
+class LaptopEnvCfg(ModularTrackingEnvCfg):
+    @property
+    def wrapper_type(self):
+        return LaptopWrapper
+
+    def __init__(self, config, actions, observations, **kwargs):
+        # Retain the exact carry student's history and frozen decoder history.
+        # Build the other groups here so carry-specific terms cannot be run.
+        obs = {"_target_": observations["_target_"],
+               "proprio_obs": observations["proprio_obs"], "policy_atm": observations["policy_atm"]}
+        package = "gear_sonic.envs.manager_env."
+        empty = lambda module: {"_target_": package + module}
+        super().__init__(config=config, actions=actions, observations=obs,
+                         commands=empty("mdp.commands.CommandsCfg"),
+                         rewards=empty("laptop_env.LaptopRewards"), terminations=empty("laptop_env.LaptopTerminations"),
+                         events=empty("mdp.events.EventCfg"), curriculum=empty("mdp.curriculum.CurriculumCfg"),
+                         recorders=empty("mdp.recorders.RecordersCfg"))
+        self.observations.policy = SceneObservation()
+        self.observations.critic = ValueObservation()
+        self.observations.privileged_obs = SceneObservation()
+        if not config["laptop_independent"]:
+            self.observations.teacher_features = TeacherObservation()
+        self.commands.motion = LaptopCommandCfg()
+        keys = config["laptop_assets"]
+        paths = [str(Path(config["laptop_usd_dir"]).resolve() / (k + ".usda")) for k in keys]
+        if not all(Path(f).is_file() for f in paths):
+            raise FileNotFoundError(f"Build or provide the laptop USD files at {paths}")
+        spawn = (sim.UsdFileCfg(usd_path=paths[0], activate_contact_sensors=True) if len(paths) == 1 else
+                 sim.MultiUsdFileCfg(usd_path=paths, random_choice=False, activate_contact_sensors=True))
+        self.scene.laptop = ArticulationCfg(
+            prim_path="{ENV_REGEX_NS}/Laptop",
+            spawn=spawn,
+            init_state=ArticulationCfg.InitialStateCfg(pos=(0.,0.,.751), joint_pos={"hinge": 1.309}),
+            actuators={},
+        )
+        self.scene.replicate_physics = len(paths) == 1
+        self.scene.contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*_ankle_roll_link",
+                                                    history_length=0, track_air_time=False)
+        self.scene.table.spawn.physics_material = sim.RigidBodyMaterialCfg(
+            static_friction=1.15, dynamic_friction=.95, restitution=0.)
+        self.scene.table.spawn.collision_props.contact_offset = .001
+        self.scene.table.spawn.collision_props.rest_offset = 0.
+        self.scene.lid_contacts = ContactSensorCfg(
+            prim_path="{ENV_REGEX_NS}/Laptop/lid",
+            filter_prim_paths_expr=["{ENV_REGEX_NS}/Robot/"+name for name in TIP_LINKS],
+            history_length=self.decimation, track_air_time=False)
+        self.scene.hand_frames = FrameTransformerCfg(
+            prim_path="{ENV_REGEX_NS}/Laptop/base", target_frames=[
+                FrameTransformerCfg.FrameCfg(name=name, prim_path="{ENV_REGEX_NS}/Robot/"+name)
+                for name in TIP_LINKS[:3]])
+        body_links = [*config["table_to_robot_contact_bodies"], *config["hand_body_contact_source_bodies"]]
+        self.scene.table_to_robot_contact_sensor = ContactSensorCfg(
+            prim_path="{ENV_REGEX_NS}/Table",
+            filter_prim_paths_expr=["{ENV_REGEX_NS}/Robot/"+link for link in body_links],
+            history_length=0, track_air_time=False)
+        self.scene.table_to_hand_contact_sensor = None
+
+
+class LaptopWrapper(ManagerEnvWrapper):
+    """The laptop command selects its own clip during precontact resets."""
+    def set_is_evaluating(self, is_evaluating=True, **kwargs):
+        self.is_evaluating = is_evaluating
+
+    def resample_motion(self):
+        self.reset()
+
+    def get_env_state_dict(self):
+        contract = getattr(self,"laptop_contract",None)
+        return {"laptop_contract": contract} if contract is not None else {}
+
+    def save_model_contract(self, config):
+        from omegaconf import OmegaConf
+
+        task = self.env.command_manager.get_term("motion")
+        bank = task.bank
+        output = Path(config.experiment_dir)
+        checkpoint = Path(self.config.action_transform_module_checkpoint).resolve()
+        with checkpoint.open("rb") as stream:
+            base_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        code_sha = os.environ.get("LAPTOP_CODE_SHA") or subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True).strip()
+        row = bank.rows[0].detach().cpu().tolist()
+        action = self.env.action_manager.get_term("joint_pos")
+        hand_frame_names = list(self.env.scene["hand_frames"].data.target_frame_names)
+        spec = dict(code_sha=code_sha, seed=int(config.seed), mode=task.mode,
+            num_envs=int(config.num_envs), total_iterations=int(config.algo.config.num_learning_iterations),
+            training_config_sha256=hashlib.sha256((output/"config.yaml").read_bytes()).hexdigest(),
+            base_checkpoint=str(checkpoint), base_sha256=base_hash, control_hz=1/self.env.step_dt,
+            assets=list(task.asset_ids), geometry=task.geometry, joint_names=task.robot.joint_names,
+            usd_sha256={key:hashlib.sha256((Path(self.config.laptop_usd_dir)/(key+".usda")).read_bytes()).hexdigest()
+                        for key in task.asset_ids},
+            body_names=task.body_names, history_length=5, history_order="oldest first",
+            default_joint_position_rad=task.robot.data.default_joint_pos[0].cpu().tolist(),
+            joint_action_scale_rad=action._scale[0].cpu().tolist(),
+            joint_action_offset_rad=action._offset[0].cpu().tolist(), action_clip=float(self.config.action_clip_value),
+            proprio_fields=["relative joint position (43, rad)", "relative joint velocity (43, rad/s)",
+                "pelvis gravity direction (3)", "pelvis angular velocity (3, rad/s)",
+                "pelvis linear velocity (3, m/s)", "previous student action (66)"],
+            scene_fields=["closest table edge point in pelvis (3, m)", "edge tangent in pelvis (3)",
+                "closest table edge point in hand frame (3, m)", "edge tangent in hand frame (3)",
+                "base position in pelvis (3, m)", "base rotation in pelvis (first two columns, row-major, 6)",
+                "hinge axis in pelvis (3)", "opening angle (rad)", "angular velocity (rad/s)",
+                "right distal-link centroid to grasp point in pelvis (3, m)"],
+            task_frame="right-handed X into desk, Y left, Z up",
+            hand_frame="mean of right thumb/index/middle distal link origins, orientation of first target in carry FrameTransformer",
+            hand_frame_targets=hand_frame_names, tabletop_edge="-X; counterclockwise tangent points -Y",
+            action=["SONIC pre-FSQ latent (64)", "left finger command", "right finger command"],
+            hand_mapping=OmegaConf.to_container(self.config.finger_primitive, resolve=True),
+            decoder_history_length=int(config.actor_prop_history_length),
+            decoder_obs=list(self.env.observation_manager._group_obs_term_names["policy_atm"]),
+            decoder_obs_dimensions=[[int(n) for n in shape] for shape in
+                                    self.env.observation_manager._group_obs_term_dim["policy_atm"]],
+            pregrasp_pose=dict(root_wxyz=row[58:65], body_rad=dict(zip(task.body_names, row[:29])),
+                               finger_travel=row[67:69]),
+            references=bank.provenance,
+            bc_end_iteration=int(config.algo.config.ppo_bc_loss_schedule.end_iteration))
+        (output / "laptop_io.json").write_text(json.dumps(spec, indent=2, allow_nan=False))
+        self.laptop_contract = spec

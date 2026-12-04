@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - /exp/manager/universal_token/distill/laptop_close_only
+  - _self_
+
+exp_var: laptop_walk_close
+experiment_dir: /home/GRAIL/outputs/laptop_grasp_model/walk_close/${timestamp}_${oc.env:LAPTOP_CODE_SHA,local}_bc${algo.config.ppo_bc_loss_schedule.end_iteration}
+manager_env:
+  config:
+    laptop_mode: walk_close
+    laptop_assets: ["00006", "00014", "00015"]
+    reference_directory: ${oc.env:LAPTOP_REFERENCE_DIR,/home/GRAIL/data/laptop_grasp_data/walk_close/selected}
+    episode_length_s: 19.
+algo:
+  config:
+    num_learning_iterations: 12000

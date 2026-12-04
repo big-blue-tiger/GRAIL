@@ -193,7 +193,8 @@ def create_manager_env(config, device, args_cli):
     _train_breadcrumb(config, "create_manager_env: constructed ManagerBasedRLEnv")
 
     _train_breadcrumb(config, "create_manager_env: wrapping env")
-    env = ManagerEnvWrapper(env, env_instance_cfg.config)
+    wrapper_type = getattr(env_instance_cfg, "wrapper_type", ManagerEnvWrapper)
+    env = wrapper_type(env, env_instance_cfg.config)
     _train_breadcrumb(config, "create_manager_env: wrapped env")
     return env
 
@@ -395,6 +396,8 @@ def main(config: OmegaConf):
 
     _train_breadcrumb(config, "main: before create_manager_env")
     env = create_manager_env(config, device, args_cli)
+    if accelerator.is_main_process and hasattr(env, "save_model_contract"):
+        env.save_model_contract(config)
     _train_breadcrumb(config, "main: after create_manager_env")
     if config.get("replay", False):
         _save_video_path = config.get("replay_save_video", None)
