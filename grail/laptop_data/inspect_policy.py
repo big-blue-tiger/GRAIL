@@ -210,6 +210,8 @@ def inspect_episode(path, episode, plot):
         if "loaded_close_progress_rad" in trace:
             metrics.update(loaded_advance_deg=float(np.rad2deg(trace["loaded_close_progress_rad"][-1])),
                            air_open_s=first(trace["opened_after_withdrawal"]))
+        if "settled_after_open" in trace:
+            metrics["settled_after_open_s"] = first(trace["settled_after_open"])
         if "open_setup_error_m" in trace:
             intact = ~acquired & (np.minimum.accumulate(angle)>=initial_deg-3.)
             error_mm = 1000*trace["open_setup_error_m"]

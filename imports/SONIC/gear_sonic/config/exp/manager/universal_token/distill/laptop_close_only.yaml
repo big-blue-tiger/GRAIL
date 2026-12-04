@@ -23,12 +23,14 @@ manager_env:
   config:
     laptop_mode: close_only
     laptop_single_stroke: true
+    laptop_pose_completion_reward: true
+    laptop_manipulation_arm_speed_weight: 3.
     laptop_solver_iterations: [8, 4]
     laptop_shape_pregrasp: true
     laptop_guard_pregrasp_opening: true
     laptop_sync_grasp_teacher: true
     laptop_zero_teacher_hold_velocity: true
-    laptop_pregrasp_progress_weight: 3.
+    laptop_pregrasp_progress_weight: 0.
     laptop_return_progress_discount: ${algo.config.gamma}
     laptop_manipulation_tilt_penalty: 1.5
     laptop_independent: false

@@ -299,6 +299,8 @@ def verify_holdout(directory, checkpoint):
             )
             last_phase = "opened_after_withdrawal" if single_stroke else "second_press"
             counters[last_phase] = bool(trace[last_phase].any() and initially_open)
+            if "settled_after_open" in trace:
+                counters["settled_after_open"] = bool(trace["settled_after_open"][-1] and initially_open)
         if any(episode[key] != value for key, value in counters.items()):
             raise ValueError(f"Reported phase counts do not match the raw episode in {path}")
         totals[asset].update(counters)

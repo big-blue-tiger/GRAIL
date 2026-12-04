@@ -24,7 +24,8 @@ from gear_sonic.utils.laptop_rewards import (
     handoff_nonpad_cost, lid_reopening_cost,
     manipulation_arm_speed_cost, motion_quality, pelvis_tilt_cost,
     outer_pad_pair_alignment, outer_pad_seating_score, palm_up_turn_score, pregrasp_pose_potential, reference_frame,
-    reference_tracking, transfer_reference_gate, walk_overspeed_cost, walk_velocity_score,
+    reference_tracking, single_stroke_pose_score, single_stroke_tempo_cost, transfer_reference_gate,
+    walk_overspeed_cost, walk_velocity_score,
     withdrawal_clearance_cost,
 )
 from gear_sonic.envs.manager_env.mdp.observations import table_edge_line_b
@@ -43,16 +44,18 @@ MIN_LOADED_CLOSE = math.radians(20.)
 CLOSE_HOLD_S = .5
 WITHDRAWAL_GRACE_S = 2.0
 OPEN_FINGER_TRAVEL_GRACE_S = .40
+COMPLETION_SETTLE_S = .5
 
 
 class ReferenceBank:
     """Pack variable-length samples once. Never create this bank during independent inference."""
 
     def __init__(self, directory, asset_ids, body_names, device, usd_dir, sync_transfer=False,
-                 track_laptop=False, track_walking=False, single_stroke=False):
+                 track_laptop=False, track_walking=False, single_stroke=False, track_stroke_tempo=False):
         records, offsets, limits, starts, rates, assets, bases, angles = [], [], [], [], [], [], [], []
         grasp_gates, transfer_gates, close_gates = [], [], []
         base_poses, lid_angles = [], []
+        measured_lid = []
         walk_stop_frames = []
         length = 0
         self.provenance = []
@@ -130,10 +133,19 @@ class ReferenceBank:
                 if fixture.is_file() and measured_reference == reference_hash:
                     with np.load(fixture, allow_pickle=False) as contact:
                         starts.append(pregrasp_reset_limit(ref, commands, contact))
+                        if track_stroke_tempo:
+                            clock, lid = contact["timestamps"], contact["hinge_angle_rad"]
+                            if (len(clock) < 2 or not np.all(np.diff(clock) > 0.)
+                                    or not np.isfinite(lid).all()):
+                                raise ValueError(f"Invalid measured hinge timeline in {fixture}")
+                            sampled = np.interp(t, clock, lid)
+                            measured_lid.append(np.column_stack((sampled, np.gradient(sampled, t))))
                     contact_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
                     if expected_traces.get(file) and expected_traces[file]!=contact_hash:
                         raise ValueError(f"Measured reset evidence changed after qualification at {fixture}")
                 else:
+                    if track_stroke_tempo:
+                        raise ValueError(f"Missing hash-matched measured hinge trajectory for {file}")
                     starts.append(pregrasp_reset_limit(ref, commands))
                 assets.append(asset)
                 rates.append(float(ref["fps"]))
@@ -176,6 +188,8 @@ class ReferenceBank:
         if not all(a in assets for a in asset_ids):
             raise ValueError(f"Selected references in {directory} must cover {asset_ids}")
         self.rows = torch.as_tensor(np.concatenate(records), device=device, dtype=torch.float32)
+        if track_stroke_tempo:
+            self.measured_lid = torch.as_tensor(np.concatenate(measured_lid), device=device, dtype=torch.float32)
         if track_laptop:
             self.lid_angles = torch.as_tensor(np.concatenate(lid_angles), device=device, dtype=torch.float32)
             self.base_poses = torch.as_tensor(np.concatenate(base_poses), device=device, dtype=torch.float32)
@@ -321,6 +335,9 @@ class LaptopTask(CommandTerm):
         self.manipulation_tilt_penalty = float(env.cfg.config.get("laptop_manipulation_tilt_penalty", 0.))
         if not 0. <= self.manipulation_tilt_penalty < math.inf:
             raise ValueError("The manipulation tilt penalty must be finite and nonnegative")
+        self.pose_completion_reward = bool(env.cfg.config.get("laptop_pose_completion_reward", False))
+        if self.pose_completion_reward and (not self.single_stroke or self.reference_rewards):
+            raise ValueError("Pose and completion rewards require the single-stroke task")
         self.manipulation_arm_speed_weight = float(env.cfg.config.get("laptop_manipulation_arm_speed_weight", 0.))
         if (not 0. <= self.manipulation_arm_speed_weight < math.inf
                 or (self.manipulation_arm_speed_weight and not self.single_stroke)):
@@ -340,7 +357,7 @@ class LaptopTask(CommandTerm):
             env.cfg.config["reference_directory"], self.asset_ids, self.body_names, self.device,
             env.cfg.config["laptop_usd_dir"], sync_transfer=self.sync_transfer_teacher,
             track_laptop=self.reference_rewards, track_walking=self.walk_gait_rewards,
-            single_stroke=self.single_stroke)
+            single_stroke=self.single_stroke, track_stroke_tempo=self.pose_completion_reward)
         geometry = self.bank.geometry if self.bank is not None else env.cfg.config.get("laptop_geometry")
         if geometry is None:
             geometry = {k: dict(hinge=HINGE[k], grip=GRIP[k], stance=[-.405, .035]) for k in self.asset_ids}
@@ -417,6 +434,9 @@ class LaptopTask(CommandTerm):
             self.loaded_close_progress = torch.zeros_like(self.start_angle)
             self.may_withdraw = torch.zeros_like(self.ever_grasped)
             self.ever_held_closed = torch.zeros_like(self.ever_grasped)
+        if self.pose_completion_reward:
+            self.completion_steps = torch.zeros_like(self.held)
+            self.completion_awarded = torch.zeros_like(self.ever_grasped)
             self.opened_after_withdrawal = torch.zeros_like(self.ever_grasped)
             self.previous_right_closed = torch.zeros_like(self.ever_grasped)
             self.air_open_started = torch.zeros_like(self.ever_grasped)
@@ -602,6 +622,9 @@ class LaptopTask(CommandTerm):
             self.ever_held_closed[ids] = False
             self.opened_after_withdrawal[ids] = False
             self.previous_right_closed[ids] = self.air_open_started[ids] = False
+        if self.pose_completion_reward:
+            self.completion_steps[ids] = 0
+            self.completion_awarded[ids] = False
         self.gripping_palm_normal[ids] = 0.
         self.recontact_angle[ids] = 0.
         self.pair_progress[ids] = 0.
@@ -874,6 +897,24 @@ class LaptopTask(CommandTerm):
         if self.single_stroke:
             self.new_held_close = self.success & ~self.ever_held_closed
             self.ever_held_closed |= self.success
+        if self.pose_completion_reward:
+            joint_speed = r.joint_vel[:, self.body_ids].abs().amax(-1)
+            quiet = ((joint_speed < math.radians(120.)) & (r.root_lin_vel_w[:, :2].norm(dim=-1) < .12)
+                     & (-r.projected_gravity_b[:, 2] > math.cos(math.radians(18.))))
+            settled = self.success & self.opened_after_withdrawal & open_in_air & quiet
+            self.completion_steps = torch.where(settled, self.completion_steps + 1, 0)
+            self.settled_after_open = self.completion_steps >= math.ceil(COMPLETION_SETTLE_S / self._env.step_dt)
+            self.completion_ready = self.settled_after_open
+            if self.bank is not None:
+                bank, sample = self.bank, self.sample
+                elapsed = (step - self.reset_step) * self._env.step_dt
+                frame = bank.offset[sample] + self.start_frame + (elapsed * bank.rate[sample]).round().long()
+                self.pose_reference_row = torch.minimum(frame, bank.last[sample])
+                reference_time = (bank.last[sample] - bank.offset[sample] - self.start_frame) / bank.rate[sample]
+                self.completion_ready = self.completion_ready & (elapsed >= reference_time + COMPLETION_SETTLE_S)
+            self.new_completion = self.completion_ready & ~self.completion_awarded
+            self.completion_awarded |= self.completion_ready
+            self.metrics["settled_after_open"] = self.settled_after_open.float()
         self.metrics["approached"] = self.near.float()
         self.metrics["pinched"] = self.ever_grasped.float()
         self.metrics["withdrawn"] = self.released.float()
@@ -986,6 +1027,8 @@ class LaptopTask(CommandTerm):
                           opened_after_withdrawal=self.opened_after_withdrawal, grasp_distances_m=self.distance,
                           right_open_error_rad=self.right_open_error_rad,
                           right_open_tolerance_rad=self.right_open_tolerance_rad)
+        if self.pose_completion_reward:
+            fields.update(settled_after_open=self.settled_after_open)
         if self.turn_lateral_margin_m is not None:
             fields.update(turn_lateral_error_m=self.turn_lateral_error_m)
         if self.return_progress_weight:
@@ -1035,6 +1078,18 @@ def laptop_state(env):
 def task_reward(env):
     t = env.command_manager.get_term("motion")
     t.measure()
+    if t.pose_completion_reward:
+        r = t.robot.data
+        manipulating = t.near | t.ever_grasped
+        pelvis_up = -r.projected_gravity_b[:, 2]
+        tilt = torch.where(manipulating, t.manipulation_tilt_penalty * pelvis_tilt_cost(pelvis_up),
+                           t.walk_tilt_penalty * pelvis_tilt_cost(pelvis_up, 20., 35.))
+        arm_cost = 0.
+        if t.manipulation_arm_speed_weight:
+            arm_cost = manipulating * t.manipulation_arm_speed_weight * manipulation_arm_speed_cost(
+                r.joint_vel[:, t.manipulation_arm_joint_ids])
+        return (t.new_completion / env.step_dt - tilt - arm_cost
+                - 12. * t.base_shift - 4. * (1. - t.base_up) - 15. * (~t.standing) - 8. * t.used_left)
     table_force = env.scene["table_to_robot_contact_sensor"].data.force_matrix_w.norm(dim=-1).sum((1,2))
     foot_speed = t.robot.data.body_lin_vel_w[:, t.foot_ids, :2].norm(dim=-1)
     grounded = env.scene["contact_forces"].data.net_forces_w[:, t.foot_sensor_ids, 2]>5.
@@ -1159,7 +1214,9 @@ def task_done(env):
     t = env.command_manager.get_term("motion")
     t.measure()
     finished = t.success
-    if t.single_stroke:
+    if t.pose_completion_reward:
+        finished = t.completion_ready
+    elif t.single_stroke:
         # Keep the episode running after the hold so the hand can withdraw and open.
         finish_by = math.ceil((CLOSE_HOLD_S + WITHDRAWAL_GRACE_S) / env.step_dt)
         # Finish a late opening command only if it persists in clear air.
@@ -1168,3 +1225,27 @@ def task_done(env):
     done = finished | ~t.standing | (t.base_shift>.16) | (t.base_up<.70) | t.used_left
     # The lid should stay at its starting angle until an opposing grasp.
     return done | t.premature_closure | t.premature_opening if t.shape_pregrasp else done
+
+
+def single_stroke_tracking_reward(env):
+    t = env.command_manager.get_term("motion")
+    t.measure()
+    if t.bank is None:
+        return torch.zeros_like(t.start_angle)
+    r = t.robot.data
+    target = t.bank.rows[t.pose_reference_row]
+    held_target = t.pose_reference_row == t.bank.last[t.sample]
+    target[:, 29:58] = target[:, 29:58].masked_fill(held_target[:, None], 0.)
+    return single_stroke_pose_score(r.joint_pos[:, t.body_ids], r.joint_vel[:, t.body_ids],
+                                    r.root_pos_w - env.scene.env_origins, r.root_quat_w, target,
+                                    t.standing & t.supported & ~t.used_left)
+
+
+def single_stroke_tempo_penalty(env):
+    t = env.command_manager.get_term("motion")
+    t.measure()
+    if t.bank is None:
+        return torch.zeros_like(t.start_angle)
+    l = t.laptop.data
+    reference_angle, reference_velocity = t.bank.measured_lid[t.pose_reference_row].unbind(-1)
+    return single_stroke_tempo_cost(l.joint_pos[:, 0], l.joint_vel[:, 0], reference_angle, reference_velocity)

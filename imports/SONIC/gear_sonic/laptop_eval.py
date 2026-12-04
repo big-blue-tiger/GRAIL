@@ -266,6 +266,8 @@ def evaluate(cfg, args, cases):
                     if task.single_stroke:
                         results[-1]["opened_after_withdrawal"] = bool(last["opened_after_withdrawal"]
                                                                       and aperture_preserved)
+                    if "settled_after_open" in last:
+                        results[-1]["settled_after_open"] = bool(last["settled_after_open"] and aperture_preserved)
                 if not active:
                     break
                 if (step+1)%100==0:
@@ -274,6 +276,8 @@ def evaluate(cfg, args, cases):
         summary = {}
         phases = ("approached", "grasped", "released", "angle_held_at_end", "success")
         phases += ("opened_after_withdrawal",) if task.single_stroke else ("second_press",)
+        if task.pose_completion_reward:
+            phases += ("settled_after_open",)
         for asset in task.asset_ids:
             rows = [r for r in results if r["asset"] == asset]
             counts = {k: sum(row[k] for row in rows) for k in phases}

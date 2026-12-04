@@ -78,6 +78,27 @@ def manipulation_arm_speed_cost(joint_velocity):
     return ((peak - comfortable_speed) / comfortable_speed).clamp(0., 3.).square()
 
 
+def single_stroke_pose_score(joints, velocity, root, orientation, target, valid):
+    """Track all 29 body joints and the reference root pose throughout the episode."""
+    position_error = (joints - target[:, :29]).square().mean(-1)
+    velocity_error = (velocity - target[:, 29:58]).square().mean(-1)
+    root_error = (root - target[:, 58:61]).square().sum(-1)
+    return valid * (3. * torch.exp(-position_error / .35**2)
+                    + .6 * torch.exp(-velocity_error / 2.5**2)
+                    + .8 * torch.exp(-root_error / .28**2)
+                    + .6 * rotation_score(orientation, target[:, 61:65], .40))
+
+
+def single_stroke_tempo_cost(angle, velocity, reference_angle, reference_velocity):
+    """Use the measured reference hinge pace and penalize getting ahead of it."""
+    closing = (-velocity).clamp_min(0.)
+    reference_closing = (-reference_velocity).clamp_min(0.)
+    excess = ((closing - reference_closing - math.radians(12.)) / math.radians(45.)).clamp(0., 4.)
+    ahead = ((reference_angle - angle - math.radians(6.)) / math.radians(25.)).clamp(0., 3.)
+    behind = ((angle - reference_angle - math.radians(6.)) / math.radians(25.)).clamp(0., 3.)
+    return 2. * excess.square() + ahead.square() + .25 * behind.square()
+
+
 def reference_tracking(
     joint, joint_velocity, root_pose, base_pose, angle, target_body, target_base,
     target_angle, right_arm_indices, returning, grasped, awaiting_pad_contact, valid,
