@@ -60,22 +60,39 @@ def assess(path, args):
         metrics = dict(arm_peak_deg_s=float(arm_speed), wrist_peak_deg=float(abs(dof[:,wrist]).max()),
                        elbow_min_deg=float(dof[:,names.index("right_elbow_joint")].min()))
         if easy and template["mode"]=="walk_close":
-            audit_path = path.with_name("left_table_clearance.json")
+            audit_path = path.with_name("hand_table_clearance.json")
+            if not audit_path.is_file():
+                audit_path = path.with_name("left_table_clearance.json")
             if audit_path.is_file():
                 audit = json.loads(audit_path.read_text())
                 if (audit["reference_sha256"]!=digest or
                         audit["contact_trace_sha256"]!=hashlib.sha256(trace_path.read_bytes()).hexdigest()):
-                    reasons.append("left palm clearance audit checksum mismatch")
+                    reasons.append("hand clearance audit checksum mismatch")
                 else:
                     for field in ("peak_table_force_n","max_left_palm_vertex_depth_m","sustained_overlap_s"):
                         metrics[field] = audit[field]
-                    if audit["sustained_overlap_s"]>0.:
+                    if audit.get("geometry_version") == 2:
+                        for side in ("left", "right"):
+                            for field in (f"max_{side}_hand_vertex_depth_m", f"sustained_{side}_overlap_s"):
+                                metrics[field] = audit[field]
+                            if audit[f"sustained_{side}_overlap_s"] > 0.:
+                                reasons.append(f"{side} hand penetrates the table under sustained load")
+                    elif getattr(args,"require_clearance_audit",False):
+                        reasons.append("stale articulated hand clearance audit")
+                    elif audit["sustained_overlap_s"]>0.:
                         reasons.append("left palm penetrates the table under sustained load")
             elif getattr(args,"require_clearance_audit",False):
-                reasons.append("missing left palm clearance audit")
+                reasons.append("missing hand clearance audit")
         planted_frame = int(template.get("walk_approach",{}).get("stop_frame",pre))
         metrics.update(planted_raise_metrics(ref,template))
         metrics["arm_peak_deg_s"] = max(metrics["arm_peak_deg_s"],metrics.get("planted_raise_peak_deg_s",0.))
+        upper = [i for i, name in enumerate(names) if any(
+            token in name for token in ("shoulder", "elbow", "wrist", "waist"))]
+        dt = np.diff(t[planted_frame:])
+        velocity = np.diff(np.rad2deg(ref["dof"][planted_frame:, upper]), axis=0) / dt[:, None]
+        acceleration = np.diff(velocity, axis=0) / (.5 * (dt[:-1] + dt[1:]))[:, None]
+        metrics.update(upper_peak_deg_s=float(abs(velocity).max(initial=0.)),
+                       upper_peak_deg_s2=float(abs(acceleration).max(initial=0.)))
         with np.load(trace_path) as trace:
             fps = float(trace["fps"])
             angle = np.rad2deg(trace["hinge_angle_rad"])
@@ -306,7 +323,7 @@ if __name__ == "__main__":
     parser.add_argument("--count",type=int,default=100)
     parser.add_argument("--report-only",action="store_true",help="Report batch quality without publishing selected.json")
     parser.add_argument("--require-clearance-audit",action="store_true",
-                        help="Require hash-matched measured left-palm/table checks in easy walking references")
+                        help="Require hash-matched articulated hand/table checks in easy walking references")
     parser.add_argument("--human-sha256",help="Require the identified human demonstration and binary commands")
     parser.add_argument("--max-arm-speed",type=float,default=180.,help="degrees/s during manipulation")
     parser.add_argument("--max-wrist-angle",type=float,default=75.,help="degrees on any wrist axis")
