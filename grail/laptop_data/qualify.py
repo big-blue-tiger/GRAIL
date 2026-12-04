@@ -316,9 +316,13 @@ def qualify(args):
     paths = sorted(args.directory.glob("*/reference.npz"))
     paths.extend(sorted((args.directory/"refills").glob("*/*/reference.npz")))
     preferred = getattr(args, "prefer_profile", None)
-    if preferred:
-        paths.sort(key=lambda path: json.loads(path.with_name("template.json").read_text()).get(
-            "interaction_profile") != preferred)
+    required = getattr(args, "require_profile", None)
+    if preferred or required:
+        profiles = {path: json.loads(path.with_name("template.json").read_text()).get("interaction_profile")
+                    for path in paths if not path.parent.name.startswith(".")}
+        paths = [path for path, profile in profiles.items() if required is None or profile == required]
+        if preferred:
+            paths.sort(key=lambda path: profiles[path] != preferred)
     for path in paths:
         if path.parent.name.startswith("."):
             continue
@@ -384,6 +388,7 @@ if __name__ == "__main__":
     parser.add_argument("--require-clearance-audit",action="store_true",
                         help="Require hash-matched articulated hand/table checks in easy walking references")
     parser.add_argument("--prefer-profile",help="Prioritize qualified references from this interaction profile")
+    parser.add_argument("--require-profile",help="Select only references generated with this interaction profile")
     parser.add_argument("--human-sha256",help="Require the identified human demonstration and binary commands")
     parser.add_argument("--max-arm-speed",type=float,default=180.,help="degrees/s during manipulation")
     parser.add_argument("--max-wrist-angle",type=float,default=75.,help="degrees on any wrist axis")
