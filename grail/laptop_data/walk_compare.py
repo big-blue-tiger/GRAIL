@@ -11,6 +11,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 
 from grail.laptop_data.reference import G1
+from grail.laptop_data.replay import find_replay_video
 from grail.walk_data_tool.export_kimodo_end_frame import trajectory_qpos
 
 
@@ -138,14 +139,16 @@ def export_guide_library(dataset, baseline, manifest):
 def walk_frames_10hz(trial, stop):
     import cv2
 
-    stem = "contact_fixture" if (trial/"contact_fixture_views.mp4").is_file() else "reference"
-    video_path = trial/(stem+"_views.mp4")
-    preview_only = not video_path.is_file()
+    physical_video = find_replay_video(trial, "contact_fixture")
+    stem = "contact_fixture" if physical_video else "reference"
+    video_path = physical_video or find_replay_video(trial, "reference")
+    preview_only = video_path is None
     if preview_only:
         video_path = trial/(stem+"_walk_10hz.mp4")
     with np.load(trial/(stem+".npz"), allow_pickle=False) as trace:
         time = trace["timestamps"]
-        xy = gaussian_filter1d(trace["root_trans_offset"][:, :2], .05*float(trace["fps"]), axis=0)
+        trace_fps = float(trace["fps"])
+        xy = gaussian_filter1d(trace["root_trans_offset"][:, :2], .05*trace_fps, axis=0)
         speed = np.linalg.norm(np.gradient(xy, time, axis=0), axis=1)
     video = cv2.VideoCapture(str(video_path))
     # A review sheet shows precisely 10 sampled instants per full second.
@@ -153,12 +156,16 @@ def walk_frames_10hz(trial, stop):
     try:
         images = []
         requested = np.arange(0., stop, .1)
-        frames = [int(np.abs(time-sec).argmin()) for sec in requested]
-        expected_frames = len(requested) if preview_only else len(time)
-        if int(video.get(cv2.CAP_PROP_FRAME_COUNT)) != expected_frames:
+        count = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = video.get(cv2.CAP_PROP_FPS)
+        expected_frames = len(requested) if preview_only else min(len(time), max(2, round(len(time)*fps/trace_fps)))
+        if not video.isOpened() or count != expected_frames:
             raise ValueError(f"{stem} video does not match the trace timeline at {trial}")
-        for index, (i, sec) in enumerate(zip(frames, requested)):
-            video.set(cv2.CAP_PROP_POS_FRAMES, index if preview_only else i)
+        captured = requested if preview_only else time[np.rint(np.linspace(0, len(time)-1, count)).astype(int)]
+        for sec in requested:
+            frame = int(np.abs(captured-sec).argmin())
+            i = int(np.abs(time-captured[frame]).argmin())
+            video.set(cv2.CAP_PROP_POS_FRAMES, frame)
             ok, img = video.read()
             if not ok:
                 raise ValueError(f"Unreadable video frame at {time[i]:.3f} s in {trial}")
@@ -212,9 +219,7 @@ def compare(args):
         if args.frames_10hz:
             result["review_sheets_10hz"] = walk_frames_10hz(trial, metrics["duration_s"])
         if args.video:
-            videos = [trial/(stem+suffix) for stem in ("contact_fixture","reference")
-                      for suffix in ("_views.mp4","_cpu_15hz_views.mp4")]
-            video = next((p for p in videos if p.is_file()),None)
+            video = find_replay_video(trial, "contact_fixture") or find_replay_video(trial, "reference")
             if video is None:
                 raise ValueError(f"Render a three-view clip before comparing {trial}")
             destination = trial/"walk_comparison.mp4"

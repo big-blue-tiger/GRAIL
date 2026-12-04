@@ -43,6 +43,7 @@ def select_vulkan_gpu(environment):
 
 def render_native(trace, usd_dir, gpu):
     import cv2
+    import numpy as np
 
     environment = os.environ.copy()
     # CUDA and Kit use different ordinals, so don't inherit the training CUDA mask.
@@ -54,12 +55,15 @@ def render_native(trace, usd_dir, gpu):
         subprocess.run([sys.executable, "-m", "grail.laptop_data.replay", str(trace), "--usd-dir", str(usd_dir),
                         "--gpu", str(gpu), "--disable-ngx", "--render-hz", "15"], env=environment, check=True)
     movie = trace.with_name(trace.stem + "_15hz_views.mp4")
+    with np.load(trace, allow_pickle=False) as rollout:
+        trace_frames = len(rollout["timestamps"])
+        expected_frames = min(trace_frames, max(2, round(trace_frames * 15. / float(rollout["fps"]))))
     reader = cv2.VideoCapture(str(movie))
     try:
         ok, image = reader.read()
         fps = reader.get(cv2.CAP_PROP_FPS)
         frames = int(reader.get(cv2.CAP_PROP_FRAME_COUNT))
-        if not ok or image.max() == 0 or abs(fps - 15.) > .01 or frames < 2:
+        if not ok or image[28:].max() == 0 or abs(fps - 15.) > .01 or frames != expected_frames:
             raise ValueError(f"Invalid native Isaac Sim video for {trace}")
         renderer = dict(engine="NVIDIA Isaac Sim", graphics_api="Vulkan", capture="Omniverse Replicator RGB",
                         motion_source="Recorded Isaac Sim policy rollout", resolution_px=[image.shape[1], image.shape[0]],

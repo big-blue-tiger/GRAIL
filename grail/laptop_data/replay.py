@@ -6,6 +6,15 @@ from pathlib import Path
 import numpy as np
 
 
+def find_replay_video(directory, stem):
+    """Prefer native Isaac Sim frames when both native and older CPU videos exist."""
+    for suffix in ("_15hz_views.mp4", "_views.mp4", "_cpu_15hz_views.mp4"):
+        video = directory / (stem + suffix)
+        if video.is_file():
+            return video
+    return None
+
+
 def render(reference, usd_dir, walk_preview=False, cpu=False, render_hz=None):
     import cv2
     import imageio.v2 as imageio

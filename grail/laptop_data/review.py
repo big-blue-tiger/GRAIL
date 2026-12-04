@@ -8,6 +8,8 @@ import subprocess
 import cv2
 import numpy as np
 
+from grail.laptop_data.replay import find_replay_video
+
 
 def plot_review(directory, ref, geom, stages):
     import matplotlib
@@ -78,32 +80,29 @@ def compare_human(directory, source, ref, stages, physical=False):
     robot_t, human_t = np.asarray(pairs).T
     if len(pairs)<2 or np.any(np.diff(robot_t)<=0) or np.any(np.diff(human_t)<0):
         raise ValueError("Invalid chronological phase correspondence")
-    human = cv2.VideoCapture(str(source))
     if physical:
         with np.load(directory/"contact_fixture.npz") as trace:
             times = trace["timestamps"]
             video_fps = float(trace["fps"])
-        robot_video = directory/"contact_fixture_views.mp4"
+        stem = "contact_fixture"
         out = directory/"human_contact_fixture_comparison.mp4"
     else:
         times = ref["timestamps"]
         video_fps = float(ref["fps"])
-        robot_video = directory/"reference_views.mp4"
+        stem = "reference"
         out = directory/"human_comparison.mp4"
     if digest != sources[0]["sha256"]:
         out = out.with_stem(out.stem+"_"+source.stem[:8])
-    if not robot_video.is_file():
+    robot_video = find_replay_video(directory, stem)
+    if robot_video is None:
+        raise FileNotFoundError(f"No {stem} replay at {directory}")
+    human = cv2.VideoCapture(str(source))
+    robot = cv2.VideoCapture(str(robot_video))
+    if robot_video.name != f"{stem}_views.mp4":
         # replay --render-hz uses endpoint-inclusive nearest source indices.
-        sampled = robot_video.with_name(robot_video.name.replace("_views.mp4","_cpu_15hz_views.mp4"))
-        if not sampled.is_file():
-            raise FileNotFoundError(robot_video)
-        robot_video = sampled
-        robot = cv2.VideoCapture(str(sampled))
         count = int(robot.get(cv2.CAP_PROP_FRAME_COUNT))
         times = times[np.rint(np.linspace(0,len(times)-1,count)).astype(int)]
         video_fps = robot.get(cv2.CAP_PROP_FPS)
-    else:
-        robot = cv2.VideoCapture(str(robot_video))
     try:
         frames = []
         while True:
@@ -243,7 +242,7 @@ def review(directory, sheets, human_video=None):
             videos = [human_video]
         for source in videos:
             compare_human(directory,source,ref,stage_idx)
-            if (directory/"contact_fixture_views.mp4").is_file():
+            if find_replay_video(directory, "contact_fixture") is not None:
                 compare_human(directory,source,ref,stage_idx,physical=True)
     return report
 
