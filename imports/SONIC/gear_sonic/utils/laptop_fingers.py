@@ -71,6 +71,17 @@ def withdrawal_clock_advance(wall_frame, delay, opening_frame, grasped, released
     return torch.where(ready, (opening_frame - (wall_frame - delay)).clamp_min(0.), 0.)
 
 
+def single_stroke_release_clock(wall_frame, delay, last, near_closed_frame, last_closed_frame,
+                                near_closed, cleared_at_target):
+    """Align the open-finger label and its body pose with a clear hand at the target angle."""
+    import torch
+
+    advance = (last_closed_frame + 1 - (wall_frame - delay)).clamp_min(0.)
+    advance = torch.where(cleared_at_target, advance, 0.)
+    withdrawal_gate = torch.where(cleared_at_target, last, last_closed_frame)
+    return advance, torch.where(near_closed, withdrawal_gate, near_closed_frame)
+
+
 def pregrasp_alignment_reward(open_error, loaded_error, closing, ready_to_close):
     """Score the open approach continuously and reward closing after alignment."""
     import torch

@@ -14,7 +14,8 @@ from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse
 from gear_sonic.envs.env_utils.joint_utils import get_body_joint_indices
 from gear_sonic.utils.laptop_fingers import (
     binary_commands, discounted_return_progress, grasp_gate_frames, grasp_teacher_clock, hinge_progress_reward,
-    pregrasp_alignment_reward, pregrasp_reset_limit, return_pad_alignment, withdrawal_clock_advance,
+    pregrasp_alignment_reward, pregrasp_reset_limit, return_pad_alignment, single_stroke_release_clock,
+    withdrawal_clock_advance,
 )
 from gear_sonic.utils.laptop_rewards import (
     LOADED_PAD_ORIGINS, OPEN_PAD_ORIGINS, PRESS_PAD_ORIGINS,
@@ -40,6 +41,9 @@ WITHDRAW_ANGLE = math.radians(12.)
 MIN_LOADED_CLOSE = math.radians(20.)
 CLOSE_HOLD_S = .5
 WITHDRAWAL_GRACE_S = 2.0
+OPEN_FINGER_TRAVEL_GRACE_S = .40
+OPEN_FINGER_TOLERANCE_FRACTION = .20
+MIN_OPEN_FINGER_TOLERANCE_RAD = .08
 
 
 class ReferenceBank:
@@ -410,6 +414,9 @@ class LaptopTask(CommandTerm):
             self.opened_after_withdrawal = torch.zeros_like(self.ever_grasped)
             self.previous_right_closed = torch.zeros_like(self.ever_grasped)
             self.air_open_started = torch.zeros_like(self.ever_grasped)
+            hand_shape = (self.num_envs, len(self.hands[1][0]))
+            self.right_open_target_rad = self.start_angle.new_zeros(hand_shape)
+            self.right_open_tolerance_rad = self.start_angle.new_zeros(hand_shape)
         self.gripping_palm_normal = torch.zeros_like(self.axis_y)
         self.recontact_angle = torch.zeros_like(self.start_angle)
         self.pair_progress = torch.zeros_like(self.start_angle)
@@ -559,7 +566,14 @@ class LaptopTask(CommandTerm):
         term = self._env.action_manager.get_term("joint_pos")
         for j,(finger_ids,opening,closing) in enumerate(self.hands):
             target = torch.lerp(opening,closing,travel[:,j:j+1])
-            joints[:,finger_ids] = target*term._scale[ids][:,finger_ids]+term._offset[ids][:,finger_ids]
+            scale = term._scale[ids][:, finger_ids]
+            offset = term._offset[ids][:, finger_ids]
+            joints[:, finger_ids] = target * scale + offset
+            if j == 1 and self.single_stroke:
+                self.right_open_target_rad[ids] = opening * scale + offset
+                travel_rad = ((closing - opening) * scale).abs()
+                self.right_open_tolerance_rad[ids] = (OPEN_FINGER_TOLERANCE_FRACTION * travel_rad).clamp_min(
+                    MIN_OPEN_FINGER_TOLERANCE_RAD)
         self.robot.write_root_state_to_sim(root, env_ids=ids)
         self.robot.write_joint_state_to_sim(joints, speeds, env_ids=ids)
         self.reset_laptop_scene(base, angle, ids)
@@ -704,7 +718,10 @@ class LaptopTask(CommandTerm):
             self.right_hand_open = ~closing
             self.air_open_started = detached & ~closing & (self.previous_right_closed | self.air_open_started)
             self.previous_right_closed = closing
-            open_in_air = clear & self.air_open_started
+            measured_fingers = r.joint_pos[:, self.hands[1][0]]
+            self.right_open_error_rad = (measured_fingers - self.right_open_target_rad).abs()
+            measured_open = (self.right_open_error_rad <= self.right_open_tolerance_rad).all(1)
+            open_in_air = clear & self.air_open_started & measured_open
             self.new_air_open = open_in_air & ~self.opened_after_withdrawal
             self.opened_after_withdrawal |= open_in_air
         self.palm_turn_cos = (self.gripping_palm_normal*palm_normal).sum(-1)
@@ -748,8 +765,12 @@ class LaptopTask(CommandTerm):
                 wall_frame = wall_frame+advance
             transfer_gate = None
             if self.single_stroke:
-                gate = b.close_gate[s]
-                transfer_gate = torch.where(self.may_withdraw, last, gate)
+                reached_target = torch.minimum(self.best_angle, q) <= CLOSE_ANGLE
+                advance, transfer_gate = single_stroke_release_clock(
+                    wall_frame, self.teacher_delay, last, b.close_gate[s], b.grasp_gates[s, 2],
+                    self.may_withdraw, self.released & reached_target)
+                self.teacher_advance += advance
+                wall_frame += advance
             elif self.sync_transfer_teacher:
                 # Stay at the last applicable target until the student clears,
                 # turns, and gets both pads onto the outer face in PhysX.
@@ -956,7 +977,9 @@ class LaptopTask(CommandTerm):
             fields.update(press_setup_error_m=self.press_setup_error)
         if self.single_stroke:
             fields.update(close_load=self.close_load, loaded_close_progress_rad=self.loaded_close_progress,
-                          opened_after_withdrawal=self.opened_after_withdrawal, grasp_distances_m=self.distance)
+                          opened_after_withdrawal=self.opened_after_withdrawal, grasp_distances_m=self.distance,
+                          right_open_error_rad=self.right_open_error_rad,
+                          right_open_tolerance_rad=self.right_open_tolerance_rad)
         if self.turn_lateral_margin_m is not None:
             fields.update(turn_lateral_error_m=self.turn_lateral_error_m)
         if self.return_progress_weight:
@@ -1086,6 +1109,8 @@ def task_reward(env):
     if t.single_stroke:
         valid = t.standing & t.supported & ~t.used_left
         near_closed = valid & t.finished_under_load & (q <= WITHDRAW_ANGLE)
+        retreating = near_closed & ~t.released
+        building_hold = (t.held > 0) & ~t.ever_held_closed
         air_open = valid & t.new_air_open
         inward = t.laptop.data.joint_vel[:, 0]
         speed_limit = torch.lerp(q.new_tensor(15.), q.new_tensor(65.),
@@ -1105,9 +1130,9 @@ def task_reward(env):
             walk_pace = 2. * walk_velocity_score(actual_xy, target_xy, walking)
             walk_pace -= 2. * walking * walk_overspeed_cost(actual_xy, target_xy)
         return (pregrasp * approach + pregrasp_progress + pinch_bonus + walk_pace
-                + .6 * (t.pinch & ~near_closed) + near_closed * hand_clear
-                + (40. * t.progress + 6. * t.new_held_close + air_open) / env.step_dt
-                + (2. + flat) * (t.held > 0) - t.ever_grasped * (fast_lid + 1.2 * reopen)
+                + .6 * (t.pinch & ~near_closed) + retreating * hand_clear
+                + (40. * t.progress + 6. * t.new_held_close + 2. * air_open) / env.step_dt
+                + (2. + flat) * building_hold - t.ever_grasped * (fast_lid + 1.2 * reopen)
                 - tilt_penalty - 12. * t.base_shift - 4. * (1. - t.base_up)
                 - 15. * (~t.standing) - 8. * t.used_left)
     return (pregrasp*approach
@@ -1125,6 +1150,8 @@ def task_done(env):
     if t.single_stroke:
         # Keep the episode running after the hold so the hand can withdraw and open.
         finish_by = math.ceil((CLOSE_HOLD_S + WITHDRAWAL_GRACE_S) / env.step_dt)
+        # Finish a late opening command only if it persists in clear air.
+        finish_by = finish_by + math.ceil(OPEN_FINGER_TRAVEL_GRACE_S / env.step_dt) * t.air_open_started
         finished = finished & (t.opened_after_withdrawal | (t.held >= finish_by))
     done = finished | ~t.standing | (t.base_shift>.16) | (t.base_up<.70) | t.used_left
     # The lid should stay at its starting angle until an opposing grasp.

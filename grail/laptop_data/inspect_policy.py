@@ -70,7 +70,15 @@ def verify_transfer_contacts(trace, normals, distance, tip_substeps, hand_peak):
         frame = np.arange(1, len(q) + 1)
         opening_started = np.maximum.accumulate(np.where(transition, frame, 0))
         interruption = np.maximum.accumulate(np.where(open_in_air, 0, frame))
-        opened = np.maximum.accumulate(clear & (opening_started > interruption))
+        measured_open = True
+        if "right_open_error_rad" in trace:
+            error = trace["right_open_error_rad"]
+            tolerance = trace["right_open_tolerance_rad"]
+            if (error.shape != (len(q), 7) or tolerance.shape != error.shape or not np.isfinite(error).all()
+                    or not np.isfinite(tolerance).all() or (error < 0).any() or (tolerance <= 0).any()):
+                raise ValueError("Invalid measured right-hand opening evidence")
+            measured_open = (error <= tolerance).all(1)
+        opened = np.maximum.accumulate(clear & (opening_started > interruption) & measured_open)
         measured.update(close_load=~released & (trace["pinch"] | (trace["grasped"] & guided)),
                         opened_after_withdrawal=opened)
     for field, expected in measured.items():
