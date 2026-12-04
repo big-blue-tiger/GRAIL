@@ -3,7 +3,9 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
@@ -292,7 +294,21 @@ def scene_parameters(template):
     return scene
 
 
+def write_json(path, value):
+    with NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            json.dump(value, stream, indent=2, allow_nan=False)
+            stream.close()
+            pending.chmod(0o644)
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
 def qualify(args):
+    output = getattr(args, "output_dir", None) or args.directory
+    output.mkdir(parents=True, exist_ok=True)
     selected = {key: [] for key in args.assets}
     selected_scenes = set()
     failures = Counter()
@@ -309,7 +325,7 @@ def qualify(args):
         key, digest, reasons, metrics = assess(path,args)
         if key not in selected:
             continue
-        entry = dict(path=str(path.relative_to(args.directory)),sha256=digest,asset=key)
+        entry = dict(path=os.path.relpath(path, output),sha256=digest,asset=key)
         if not reasons:
             evidence = json.loads(path.with_name("contact_fixture.json").read_text())
             entry["usd_sha256"] = evidence.get("usd_sha256")
@@ -337,22 +353,25 @@ def qualify(args):
         item = json.loads(path.read_text())
         if item["asset"] in selected:
             template = json.loads(path.with_name("template.json").read_text())
-            generation_rejections.append(dict(**item,path=str(path.relative_to(args.directory)),
+            generation_rejections.append(dict(**item,path=os.path.relpath(path, output),
                                                scene=scene_parameters(template)))
     report = dict(counts=counts,rejection_counts=dict(failures),trials=records,
                   generation_rejections=generation_rejections)
-    (args.directory/"qualification.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+    write_json(output/"qualification.json", report)
     print(json.dumps(dict(counts=counts,rejection_counts=dict(failures),
                           generation_rejections=len(generation_rejections))),flush=True)
     if getattr(args,"report_only",False):
         return
     if min(counts.values())<args.count:
         raise SystemExit("Generate and check additional candidates for the underrepresented assets")
-    manifest = dict(criteria={k:v for k,v in vars(args).items() if k not in ("directory","report_only")},
+    manifest = dict(criteria={k:v for k,v in vars(args).items() if k not in ("directory","report_only","output_dir")},
                     references=[item for group in selected.values() for item in group])
-    tmp = args.directory/"selected.json.tmp"
-    tmp.write_text(json.dumps(manifest,indent=2,allow_nan=False))
-    tmp.replace(args.directory/"selected.json")
+    selected_path = output/"selected.json"
+    if getattr(args, "output_dir", None) is not None and selected_path.is_file():
+        if json.loads(selected_path.read_text()) != manifest:
+            raise SystemExit(f"Selection already frozen in {selected_path}")
+        return
+    write_json(selected_path, manifest)
 
 
 if __name__ == "__main__":
@@ -360,6 +379,7 @@ if __name__ == "__main__":
     parser.add_argument("directory",type=Path)
     parser.add_argument("--assets",nargs="+",default=["00006","00014","00015"])
     parser.add_argument("--count",type=int,default=100)
+    parser.add_argument("--output-dir",type=Path,help="Freeze the selected references in a separate training directory")
     parser.add_argument("--report-only",action="store_true",help="Report batch quality without publishing selected.json")
     parser.add_argument("--require-clearance-audit",action="store_true",
                         help="Require hash-matched articulated hand/table checks in easy walking references")
