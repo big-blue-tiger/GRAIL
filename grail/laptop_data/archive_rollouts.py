@@ -41,7 +41,7 @@ def select_vulkan_gpu(environment):
     return max(candidates, key=lambda item: item[0])[1] if candidates else 0
 
 
-def render_native(trace, usd_dir, gpu):
+def render_native(trace, usd_dir, gpu, timeout=None):
     import cv2
     import numpy as np
 
@@ -53,7 +53,8 @@ def render_native(trace, usd_dir, gpu):
         if gpu is None:
             gpu = select_vulkan_gpu(environment)
         subprocess.run([sys.executable, "-m", "grail.laptop_data.replay", str(trace), "--usd-dir", str(usd_dir),
-                        "--gpu", str(gpu), "--disable-ngx", "--render-hz", "15"], env=environment, check=True)
+                        "--gpu", str(gpu), "--disable-ngx", "--render-hz", "15"], env=environment, check=True,
+                       timeout=timeout)
     movie = trace.with_name(trace.stem + "_15hz_views.mp4")
     with np.load(trace, allow_pickle=False) as rollout:
         trace_frames = len(rollout["timestamps"])
