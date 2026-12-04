@@ -13,6 +13,7 @@ from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse
 
 from gear_sonic.envs.env_utils.joint_utils import get_body_joint_indices
 from gear_sonic.utils.laptop_fingers import (
+    MIN_OPEN_FINGER_TOLERANCE_RAD, OPEN_FINGER_TOLERANCE_FRACTION,
     binary_commands, discounted_return_progress, grasp_gate_frames, grasp_teacher_clock, hinge_progress_reward,
     pregrasp_alignment_reward, pregrasp_reset_limit, return_pad_alignment, single_stroke_release_clock,
     withdrawal_clock_advance,
@@ -42,8 +43,6 @@ MIN_LOADED_CLOSE = math.radians(20.)
 CLOSE_HOLD_S = .5
 WITHDRAWAL_GRACE_S = 2.0
 OPEN_FINGER_TRAVEL_GRACE_S = .40
-OPEN_FINGER_TOLERANCE_FRACTION = .20
-MIN_OPEN_FINGER_TOLERANCE_RAD = .08
 
 
 class ReferenceBank:

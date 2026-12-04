@@ -15,10 +15,11 @@ from isaaclab.terrains import TerrainImporter
 from isaaclab.utils import configclass
 
 from gear_sonic.envs.manager_env.laptop_task import (
-    CLOSE_HOLD_S, FRONT_HEADING_TOLERANCE_DEG, FRONT_LATERAL_TOLERANCE_M, MIN_OPEN_FINGER_TOLERANCE_RAD,
-    OPEN_FINGER_TOLERANCE_FRACTION, OPEN_FINGER_TRAVEL_GRACE_S, WITHDRAWAL_GRACE_S,
+    CLOSE_HOLD_S, FRONT_HEADING_TOLERANCE_DEG, FRONT_LATERAL_TOLERANCE_M, OPEN_FINGER_TRAVEL_GRACE_S,
+    WITHDRAWAL_GRACE_S,
     LaptopCommandCfg, TIP_LINKS, laptop_state, reference_quality_reward, task_done, task_reward, teacher_obs,
 )
+from gear_sonic.utils.laptop_fingers import MIN_OPEN_FINGER_TOLERANCE_RAD, OPEN_FINGER_TOLERANCE_FRACTION
 from gear_sonic.envs.manager_env.mdp.micro_step_reward import MicroStepPenalty
 from gear_sonic.envs.manager_env.modular_tracking_env_cfg import ModularTrackingEnvCfg
 from gear_sonic.envs.wrapper.manager_env_wrapper import ManagerEnvWrapper

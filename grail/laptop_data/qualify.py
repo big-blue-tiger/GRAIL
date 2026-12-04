@@ -8,6 +8,32 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+from imports.SONIC.gear_sonic.utils.laptop_fingers import (
+    MIN_OPEN_FINGER_TOLERANCE_RAD, OPEN_FINGER_TOLERANCE_FRACTION, RIGHT_HAND_JOINTS,
+)
+
+
+def measured_opening(trace, command_open_time):
+    """Check that the right finger joints reached the open target after clearing the lid."""
+    if "right_open_error_rad" in trace:
+        error, tolerance = trace["right_open_error_rad"], trace["right_open_tolerance_rad"]
+    else:
+        # Older fixtures record physical targets in left-then-right actuator order.
+        targets = trace["finger_target_rad"][:, len(RIGHT_HAND_JOINTS):]
+        close_command = trace["finger_command"][:, 1] > .5
+        if targets.shape != (len(trace["timestamps"]), len(RIGHT_HAND_JOINTS)) or not close_command.any():
+            return None
+        names = trace["dof_names"].tolist()
+        ids = [names.index(joint) for joint in RIGHT_HAND_JOINTS]
+        opened, closed = targets[0], targets[close_command][0]
+        tolerance = np.maximum(OPEN_FINGER_TOLERANCE_FRACTION * np.abs(closed - opened),
+                               MIN_OPEN_FINGER_TOLERANCE_RAD)
+        error = np.abs(trace["dof"][:, ids] - opened)
+    eligible = ((trace["timestamps"] >= command_open_time) & trace["opened_after_withdrawal"]
+                & (trace["finger_command"][:, 1] < .5) & (trace["clear_steps"] >= np.ceil(.12 * trace["fps"])))
+    events = np.flatnonzero(eligible & (error <= tolerance).all(1))
+    return float(trace["timestamps"][events[0]]) if len(events) else None
+
 
 def planted_raise_metrics(ref, template):
     plan = template.get("walk_approach")
@@ -183,6 +209,12 @@ def assess(path, args):
                                 metrics[metric] = float(trace["timestamps"][event[0]]) if len(event) else None
                                 if not len(event):
                                     reasons.append(f"missing measured {field.replace('_', ' ')}")
+                        if ("opened_after_withdrawal" in trace and
+                                ("right_open_error_rad" in trace or "finger_target_rad" in trace)):
+                            physical_open = measured_opening(trace,t[opened[0]])
+                            metrics["physical_air_open_s"] = physical_open
+                            if physical_open is None:
+                                reasons.append("right fingers did not physically open in air")
                         if "loaded_close_progress_rad" in trace:
                             metrics["measured_loaded_close_progress_deg"] = float(np.rad2deg(
                                 trace["loaded_close_progress_rad"].max()))

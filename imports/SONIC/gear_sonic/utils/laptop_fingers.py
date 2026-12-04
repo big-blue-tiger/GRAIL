@@ -2,6 +2,13 @@
 import numpy as np
 
 
+OPEN_FINGER_TOLERANCE_FRACTION = .20
+MIN_OPEN_FINGER_TOLERANCE_RAD = .08
+RIGHT_HAND_JOINTS = tuple(f"right_hand_{digit}_{link}_joint" for digit, links in
+                         (("index", (0, 1)), ("middle", (0, 1)), ("thumb", (0, 1, 2)))
+                         for link in links)
+
+
 def binary_commands(reference):
     if "finger_command" in reference:
         commands = reference["finger_command"]
