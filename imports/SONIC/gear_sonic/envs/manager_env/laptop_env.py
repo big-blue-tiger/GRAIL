@@ -8,15 +8,17 @@ import subprocess
 import isaaclab.sim as sim
 from isaaclab.assets import ArticulationCfg
 from isaaclab.envs import mdp
-from isaaclab.managers import ObservationGroupCfg, ObservationTermCfg, RewardTermCfg, TerminationTermCfg
+from isaaclab.managers import ObservationGroupCfg, ObservationTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from isaaclab.sensors import ContactSensorCfg, FrameTransformerCfg
+from isaaclab.sim.utils import clone
 from isaaclab.terrains import TerrainImporter
 from isaaclab.utils import configclass
 
 from gear_sonic.envs.manager_env.laptop_task import (
     FRONT_HEADING_TOLERANCE_DEG, FRONT_LATERAL_TOLERANCE_M,
-    LaptopCommandCfg, TIP_LINKS, laptop_state, task_done, task_reward, teacher_obs,
+    LaptopCommandCfg, TIP_LINKS, laptop_state, reference_quality_reward, task_done, task_reward, teacher_obs,
 )
+from gear_sonic.envs.manager_env.mdp.micro_step_reward import MicroStepPenalty
 from gear_sonic.envs.manager_env.modular_tracking_env_cfg import ModularTrackingEnvCfg
 from gear_sonic.envs.wrapper.manager_env_wrapper import ManagerEnvWrapper
 
@@ -50,6 +52,35 @@ class LaptopRewards:
 
 
 @configclass
+class LaptopReferenceRewards(LaptopRewards):
+    motion_tracking = RewardTermCfg(func=reference_quality_reward, weight=1., params={"name": "motion_tracking"})
+    base_tracking = RewardTermCfg(func=reference_quality_reward, weight=1., params={"name": "base_tracking"})
+    lid_tracking = RewardTermCfg(func=reference_quality_reward, weight=1., params={"name": "lid_tracking"})
+    approach_braking = RewardTermCfg(func=reference_quality_reward, weight=1., params={"name": "approach_braking"})
+    lid_speed = RewardTermCfg(func=reference_quality_reward, weight=1., params={"name": "lid_speed"})
+    contact_impact = RewardTermCfg(func=reference_quality_reward, weight=1., params={"name": "contact_impact"})
+
+
+_ANKLES = ["left_ankle_roll_link", "right_ankle_roll_link"]
+
+
+@configclass
+class LaptopWalkingRewards(LaptopReferenceRewards):
+    walk_velocity = RewardTermCfg(func=reference_quality_reward, weight=1., params={"name": "walk_velocity"})
+    micro_step = RewardTermCfg(
+        func=MicroStepPenalty,
+        weight=-12.,
+        params={
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=_ANKLES, preserve_order=True),
+            "asset_cfg": SceneEntityCfg("robot", body_names=_ANKLES, preserve_order=True),
+            "min_step_length": .10,
+            "min_air_time": .20,
+            "min_measured_displacement": .03,
+            "min_measured_air_time": .08,
+        })
+
+
+@configclass
 class LaptopTerminations:
     time_out = TerminationTermCfg(func=mdp.time_out, time_out=True)
     task = TerminationTermCfg(func=task_done)
@@ -76,6 +107,19 @@ class LaptopLocalGround(TerrainImporter):
             sim.bind_physics_material(path, material_path, stage=stage)
 
 
+@clone
+def spawn_locked_table(prim_path, cfg, translation=None, orientation=None):
+    """Spawn a resettable rigid table with all six motion axes locked."""
+    from pxr import PhysxSchema
+
+    spawn = sim.spawn_from_usd if isinstance(cfg, sim.UsdFileCfg) else sim.spawn_cuboid
+    prim = spawn(prim_path, cfg, translation=translation, orientation=orientation)
+    rigid = PhysxSchema.PhysxRigidBodyAPI.Apply(prim)
+    rigid.CreateLockedPosAxisAttr(0b111)
+    rigid.CreateLockedRotAxisAttr(0b111)
+    return prim
+
+
 class LaptopEnvCfg(ModularTrackingEnvCfg):
     @property
     def wrapper_type(self):
@@ -88,9 +132,14 @@ class LaptopEnvCfg(ModularTrackingEnvCfg):
                "proprio_obs": observations["proprio_obs"], "policy_atm": observations["policy_atm"]}
         package = "gear_sonic.envs.manager_env."
         empty = lambda module: {"_target_": package + module}
+        rewards = "LaptopRewards"
+        tracking_gait = False
+        if config.get("laptop_reference_rewards", False) and not config["laptop_independent"]:
+            tracking_gait = config["laptop_mode"] == "walk_close" and config.get("laptop_walk_gait_rewards", False)
+            rewards = "LaptopWalkingRewards" if tracking_gait else "LaptopReferenceRewards"
         super().__init__(config=config, actions=actions, observations=obs,
                          commands=empty("mdp.commands.CommandsCfg"),
-                         rewards=empty("laptop_env.LaptopRewards"), terminations=empty("laptop_env.LaptopTerminations"),
+                         rewards=empty("laptop_env." + rewards), terminations=empty("laptop_env.LaptopTerminations"),
                          events=empty("mdp.events.EventCfg"), curriculum=empty("mdp.curriculum.CurriculumCfg"),
                          recorders=empty("mdp.recorders.RecordersCfg"))
         if config.get("laptop_offline_ground", False):
@@ -107,6 +156,13 @@ class LaptopEnvCfg(ModularTrackingEnvCfg):
             raise FileNotFoundError(f"Build or provide the laptop USD files at {paths}")
         spawn = (sim.UsdFileCfg(usd_path=paths[0], activate_contact_sensors=True) if len(paths) == 1 else
                  sim.MultiUsdFileCfg(usd_path=paths, random_choice=False, activate_contact_sensors=True))
+        solver_iterations = config.get("laptop_solver_iterations")
+        if solver_iterations is not None:
+            position_iterations, velocity_iterations = solver_iterations
+            spawn.articulation_props = sim.ArticulationRootPropertiesCfg(
+                solver_position_iteration_count=position_iterations,
+                solver_velocity_iteration_count=velocity_iterations,
+            )
         self.scene.laptop = ArticulationCfg(
             prim_path="{ENV_REGEX_NS}/Laptop",
             spawn=spawn,
@@ -121,11 +177,17 @@ class LaptopEnvCfg(ModularTrackingEnvCfg):
             self.scene.laptop.init_state.joint_pos = {"hinge": fixture["angle_rad"]}
         self.scene.replicate_physics = len(paths) == 1
         self.scene.contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*_ankle_roll_link",
-                                                    history_length=0, track_air_time=False)
+                                                    history_length=0, track_air_time=tracking_gait)
         self.scene.table.spawn.physics_material = sim.RigidBodyMaterialCfg(
             static_friction=1.15, dynamic_friction=.95, restitution=0.)
         self.scene.table.spawn.collision_props.contact_offset = .001
         self.scene.table.spawn.collision_props.rest_offset = 0.
+        if config["laptop_mode"] == "walk_close":
+            # A kinematic table can return to its spawn pose on the first
+            # physics step. A locked rigid actor retains each reset pose.
+            self.scene.table.spawn.rigid_props.kinematic_enabled = False
+            self.scene.table.spawn.rigid_props.disable_gravity = True
+            self.scene.table.spawn.func = spawn_locked_table
         self.scene.lid_contacts = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Laptop/lid",
             filter_prim_paths_expr=["{ENV_REGEX_NS}/Robot/"+name for name in TIP_LINKS],
@@ -205,6 +267,9 @@ class LaptopWrapper(ManagerEnvWrapper):
                                finger_travel=row[67:69]),
             references=bank.provenance, reference_manifest_sha256=bank.manifest_sha256,
             bc_end_iteration=int(config.algo.config.ppo_bc_loss_schedule.end_iteration))
+        solver_iterations = self.config.get("laptop_solver_iterations")
+        if solver_iterations is not None:
+            spec["laptop_solver_iterations"] = list(solver_iterations)
         if task.front_stance:
             spec["front_stance"] = dict(frame="laptop base", forward_axis="+X", root_x="negative",
                 max_lateral_error_m=FRONT_LATERAL_TOLERANCE_M, max_heading_error_deg=FRONT_HEADING_TOLERANCE_DEG)

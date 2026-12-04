@@ -24,20 +24,30 @@ manager_env:
     laptop_mode: close_only
     laptop_shape_pregrasp: true
     laptop_guard_pregrasp_opening: true
-    laptop_shape_transfer: false
-    laptop_return_approach_scale_m: null
-    laptop_return_progress_weight: 0.
+    laptop_shape_transfer: true
+    laptop_return_approach_scale_m: .12
+    laptop_return_progress_weight: 4.
+    laptop_return_pair_alignment_weight: .75
     laptop_return_progress_discount: ${algo.config.gamma}
-    laptop_return_turn_bonus: 0.
-    laptop_first_stroke_target_deg: null
-    laptop_turn_lateral_margin_m: null
+    laptop_return_turn_bonus: 2.
+    laptop_return_index_bonus: 0.
+    laptop_unpaired_close_penalty: 0.
+    laptop_first_stroke_target_deg: 20
+    laptop_turn_lateral_margin_m: .15
     laptop_sync_grasp_teacher: true
-    laptop_sync_transfer_teacher: false
+    laptop_sync_transfer_teacher: true
+    laptop_sync_teacher_turn_in_reach: true
+    laptop_sync_teacher_release: true
+    laptop_zero_teacher_hold_velocity: true
+    laptop_reference_rewards: true
+    laptop_handoff_nonpad_penalty: .5
+    laptop_first_stroke_brake_penalty: 1.
+    laptop_closed_handoff_weight: 1.
     laptop_independent: false
     laptop_offline_ground: false
     laptop_assets: ["00015"]
     laptop_usd_dir: ${oc.env:LAPTOP_USD_DIR,/home/GRAIL/data/laptop_grasp_data/close_only/20261203_0c85640_source-friction-bench/usd}
-    reference_directory: ${oc.env:LAPTOP_REFERENCE_DIR,/home/GRAIL/data/laptop_grasp_data/close_only/selected}
+    reference_directory: ${oc.env:LAPTOP_REFERENCE_DIR,/home/GRAIL/data/laptop_grasp_data/close_only/20261203_6b596f8_v20-stable-front}
     pregrasp_pose: null
     add_object: false
     add_table: true
@@ -76,7 +86,7 @@ algo:
     teacher_checkpoint: null
     laptop_bc_scale: 10.
     laptop_reset_bc_weight: 8.
-    laptop_high_angle_bc_weight: 1.
+    laptop_high_angle_bc_weight: 2.
     laptop_right_close_bc_weight: 6.
     laptop_right_transfer_open_bc_weight: 1.
     eval_frequency: 100000
@@ -89,7 +99,7 @@ algo:
     ppo_bc_loss_schedule:
       enabled: true
       bc_min_coef: 0.
-      end_iteration: 1000
+      end_iteration: 2000
     actor:
       has_aux_loss: false
       backbone:

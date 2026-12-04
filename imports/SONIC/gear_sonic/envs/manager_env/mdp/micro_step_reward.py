@@ -24,6 +24,10 @@ class MicroStepPenalty(ManagerTermBase):
         params = cfg.params
         if params["min_step_length"] <= 0 or params["min_air_time"] <= 0:
             raise ValueError("Micro-step length and air-time thresholds must be positive")
+        if not 0. <= params.get("min_measured_displacement", 0.) < params["min_step_length"]:
+            raise ValueError("Measured displacement floor must be below the micro-step threshold")
+        if not 0. <= params.get("min_measured_air_time", 0.) < params["min_air_time"]:
+            raise ValueError("Measured air-time floor must be below the micro-step threshold")
         # Reference-speed gating is disabled.
         # if not 0 <= params["slow_speed_full"] < params["slow_speed_zero"]:
         #     raise ValueError("Expected 0 <= slow_speed_full < slow_speed_zero")
@@ -33,8 +37,12 @@ class MicroStepPenalty(ManagerTermBase):
         asset = env.scene[asset_cfg.name]
         if not sensor.cfg.track_air_time:
             raise ValueError("MicroStepPenalty requires contact sensor track_air_time=True")
-        sensor_names = [sensor.body_names[i] for i in sensor_cfg.body_ids]
-        asset_names = [asset.body_names[i] for i in asset_cfg.body_ids]
+        sensor_ids = sensor_cfg.body_ids
+        asset_ids = asset_cfg.body_ids
+        sensor_names = (list(sensor.body_names[sensor_ids]) if isinstance(sensor_ids, slice)
+                        else [sensor.body_names[i] for i in sensor_ids])
+        asset_names = (list(asset.body_names[asset_ids]) if isinstance(asset_ids, slice)
+                       else [asset.body_names[i] for i in asset_ids])
         if len(sensor_names) != 2 or sensor_names != asset_names:
             raise ValueError("Select the same two ordered foot bodies in sensor_cfg and asset_cfg")
         shape = (env.num_envs, 2)
@@ -58,6 +66,7 @@ class MicroStepPenalty(ManagerTermBase):
         # Accept legacy configs, but these gate parameters are currently ignored.
         command_name: str = "motion_velocity", slow_speed_full: float = 0.05,
         slow_speed_zero: float = 0.10, use_slow_speed_gate: bool = False,
+        min_measured_displacement: float = 0., min_measured_air_time: float = 0.,
     ):
         sensor = env.scene.sensors[sensor_cfg.name]
         xy = env.scene[asset_cfg.name].data.body_pos_w[:, asset_cfg.body_ids, :2]
@@ -69,7 +78,8 @@ class MicroStepPenalty(ManagerTermBase):
         air_time = sensor.data.last_air_time[:, sensor_cfg.body_ids]
         cost = (
             touchdown * (length < min_step_length)
-            * (air_time < min_air_time)
+            * (length >= min_measured_displacement)
+            * (air_time < min_air_time) * (air_time >= min_measured_air_time)
         ).sum(dim=-1)
         self._valid_swing.copy_((self._valid_swing | takeoff) & ~contact)
         self._was_contact.copy_(contact)

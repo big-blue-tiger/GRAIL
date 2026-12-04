@@ -131,6 +131,8 @@ def replay_batch(env, manager, trials, fixture_hash, offline_ground=False):
             pinched_before_close=bool(trace["grasped"].any()), final_angle_deg=float(np.rad2deg(trace["hinge_angle_rad"][-1])),
             max_base_shift_m=float(trace["base_shift_m"].max()),success=bool(trace["success"].any()),
             left_contact=bool(trace["used_left"].any()))
+        if solver_iterations := manager.get("laptop_solver_iterations"):
+            report["laptop_solver_iterations"] = list(solver_iterations)
         path.with_name("contact_fixture.json").write_text(json.dumps(report,indent=2))
         print(json.dumps(report),flush=True)
 
@@ -147,6 +149,8 @@ def inspect(args):
     digest = hashlib.sha256()
     digest.update(f"scene_seed={args.seed}/separate_physics={args.separate_physics}"
                   f"/device={args.device}/offline_ground={args.offline_ground}".encode())
+    if args.laptop_solver_iterations is not None:
+        digest.update(f"/laptop_solver_iterations={args.laptop_solver_iterations}".encode())
     for file in (Path(__file__), package/"envs/manager_env/laptop_env.py",
                  package/"envs/manager_env/laptop_task.py", package/"envs/manager_env/robots/g1.py",
                  package/"config/exp/manager/universal_token/distill/laptop_close_only.yaml"):
@@ -187,6 +191,8 @@ def inspect(args):
     OmegaConf.set_struct(manager,False)
     manager.laptop_independent = True
     manager.laptop_offline_ground = args.offline_ground
+    if args.laptop_solver_iterations is not None:
+        manager.laptop_solver_iterations = args.laptop_solver_iterations
     first = trial_data(files[0],float(manager.sim_dt))
     key = first["asset"]
     manager.laptop_assets = [key]
@@ -231,6 +237,8 @@ if __name__ == "__main__":
     p.add_argument("--seed",type=int,default=0,help="Isaac scene seed recorded with each measured contact trace")
     p.add_argument("--separate-physics",action="store_true",
                    help="Import each environment's USD physics directly instead of replicating the first articulation")
+    p.add_argument("--laptop-solver-iterations", type=int, nargs=2, metavar=("POSITION", "VELOCITY"),
+                   help="Use the same laptop articulation solver iterations as policy training")
     p.add_argument("--offline-ground", action="store_true",
                    help="Use a local PhysX ground plane with the configured friction")
     p.add_argument("--asset",choices=("00006","00014","00015"))

@@ -8,8 +8,11 @@ experiment_dir: /home/GRAIL/outputs/laptop_grasp_model/walk_close/${timestamp}_$
 manager_env:
   config:
     laptop_mode: walk_close
+    laptop_walk_gait_rewards: true
+    # Resolve static hinge friction across the full randomized aperture range.
+    laptop_solver_iterations: [8, 4]
     laptop_assets: ["00006", "00014", "00015"]
-    reference_directory: ${oc.env:LAPTOP_REFERENCE_DIR,/home/GRAIL/data/laptop_grasp_data/walk_close/selected}
+    reference_directory: ${oc.env:LAPTOP_REFERENCE_DIR,/home/GRAIL/data/laptop_grasp_data/walk_close/20261203_3b19fc2_v20_gait_refined}
     episode_length_s: 19.
 algo:
   config:

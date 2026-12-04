@@ -36,6 +36,14 @@ def pregrasp_reset_limit(reference, commands, contact_trace=None):
     return max(1, min(limit, int(closing[0]))) if len(closing) else max(1, limit)
 
 
+def grasp_gate_frames(commands, stages):
+    closing = np.flatnonzero(commands[:, 1])
+    last_open = max(0, int(closing[0])-1) if len(closing) else stages["pinch"]
+    pinch_gate = max(last_open, stages.get("settle", stages["pinch"]))
+    last_closed = max(pinch_gate, int(closing[-1])) if len(closing) else len(commands)-1
+    return [last_open, pinch_gate, last_closed]
+
+
 def grasp_teacher_clock(wall_frame, delay, gates, last, saw_open_alignment, grasped,
                         may_withdraw=None, transfer_gate=None):
     """Pause only overdue reference frames, keeping the entire teacher horizon on the held pose."""
@@ -52,6 +60,15 @@ def grasp_teacher_clock(wall_frame, delay, gates, last, saw_open_alignment, gras
     overdue = wall_frame-delay >= gate
     delay = torch.where(pause, torch.maximum(delay, wall_frame-gate), delay)
     return delay, torch.where(overdue, gate, horizon)
+
+
+def withdrawal_clock_advance(wall_frame, delay, opening_frame, grasped, released, angle):
+    """Catch up to the paired body and open-hand labels when the release stage is due."""
+    import torch
+
+    reached_clearance = (angle > np.deg2rad(3.)) & (angle <= np.deg2rad(17.))
+    ready = released | (grasped & reached_clearance)
+    return torch.where(ready, (opening_frame - (wall_frame - delay)).clamp_min(0.), 0.)
 
 
 def pregrasp_alignment_reward(open_error, loaded_error, closing, ready_to_close):

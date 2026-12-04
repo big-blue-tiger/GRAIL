@@ -27,6 +27,12 @@ def evaluation_cases(count, seed):
     return cases
 
 
+def rise_before_grasp_deg(angles_rad, grasped, initial_rad):
+    first = np.flatnonzero(grasped)
+    before = angles_rad[:first[0]+1] if len(first) else angles_rad
+    return float(np.rad2deg(before.max()-initial_rad))
+
+
 def check_sector_starts(values, root, quat_wxyz, base, station, table_height, angle_rad):
     """Verify the held-out scene using the live articulation and table state."""
     toward = station-root[:, :2]
@@ -206,9 +212,18 @@ def evaluate(cfg, args, cases):
                     key = task.asset_ids[i % len(task.asset_ids)]
                     case_id = int(i // len(task.asset_ids))
                     trace = {name: np.stack([a[i] for a in values]) for name, values in frames.items()}
+                    if sector_errors is not None:
+                        height = .7 + .1 * cases[case_id, 2]
+                        difference = np.abs(trace["table_height"] - height)
+                        if not np.isfinite(difference).all() or difference.max() > .0005:
+                            raise RuntimeError(f"Table height changed during {key} case {case_id}")
                     last = {name: a[-1] for name, a in trace.items()}
+                    rise = rise_before_grasp_deg(trace["hinge_angle_rad"], trace["grasped"], initial_angle[i])
+                    aperture_preserved = rise <= 3.
                     if args.check_scene:
                         reason = "scene_check"
+                    elif not aperture_preserved:
+                        reason = "premature_opening"
                     elif last["success"]:
                         reason = "closed"
                     elif last["used_left"]:
@@ -239,10 +254,13 @@ def evaluate(cfg, args, cases):
                         initial_angle_rad=initial_angle[i], initial_root_xyz=start_position[i],
                         initial_base_xyz=start_base[i], operating_station_xy=station[i])
                     results.append(dict(asset=key, case=case_id, reason=reason, trace=file.name,
-                        approached=bool(trace["approached"].any()), grasped=bool(trace["grasped"].any()),
-                        released=bool(trace["released"].any()), second_press=bool(trace["second_press"].any()),
+                        approached=bool(trace["approached"].any()),
+                        grasped=bool(trace["grasped"].any() and aperture_preserved),
+                        released=bool(trace["released"].any() and aperture_preserved),
+                        second_press=bool(trace["second_press"].any() and aperture_preserved),
+                        rise_before_grasp_deg=rise, initial_aperture_preserved=aperture_preserved,
                         angle_held_at_end=bool(angle_held_at_end),
-                        success=bool(last["success"]), final_deg=float(np.rad2deg(last["hinge_angle_rad"]))))
+                        success=(reason == "closed"), final_deg=float(np.rad2deg(last["hinge_angle_rad"]))))
                 if not active:
                     break
                 if (step+1)%100==0:
@@ -264,7 +282,7 @@ def evaluate(cfg, args, cases):
             report["action_selection"] = "sampled" if args.sample_actions else "mean"
         if sector_errors is not None:
             report["max_sector_reset_error"] = sector_errors
-        if (args.checkpoint and not args.sample_actions and task.mode=="walk_close" and args.cases_per_asset==100
+        if (args.checkpoint and task.mode=="walk_close" and args.cases_per_asset==100
                 and set(task.asset_ids)=={"00006","00014","00015"}):
             report["full_holdout_passed"] = all(row["cases"]==100 and row["success"]>=80
                                                for row in summary.values())

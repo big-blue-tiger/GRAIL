@@ -8,6 +8,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.signal import find_peaks
 from scipy.spatial.transform import Rotation
 
 
@@ -98,6 +99,17 @@ def inspect_episode(path, episode, plot):
         tilt = np.rad2deg(np.arccos(np.clip(trace["base_up"],-1.,1.)))
         base_shift = 1000*trace["base_shift_m"]
         released, returned = trace["released"], trace["second_press"]
+        pelvis = trace["root_trans_offset"]
+        pelvis_up = Rotation.from_quat(trace["root_rot"]).as_matrix()[:, 2, 2]
+        pelvis_tilt = np.rad2deg(np.arccos(pelvis_up.clip(-1., 1.)))
+        arrivals = np.flatnonzero(trace["approached"])
+        walk_end = int(arrivals[0]) + 1 if len(arrivals) else len(t)
+        walk_speed = np.linalg.norm(np.diff(pelvis[:walk_end, :2], axis=0), axis=1) / np.diff(t[:walk_end])
+        moving_speed = walk_speed[walk_speed > .18]
+        stroke = trace["grasped"] & ~released
+        stroke_angles = angle[stroke]
+        reopenings, _ = find_peaks(stroke_angles, prominence=10., distance=max(1, .35 * float(trace["fps"])))
+        reopening_deg = stroke_angles - np.minimum.accumulate(stroke_angles)
         turning = released & ~returned
         return_aperture = released & (angle > 3.) & (angle < initial_deg - 15.)
         if "press_setup_error_m" in trace:
@@ -124,6 +136,13 @@ def inspect_episode(path, episode, plot):
             two_finger_advance_deg=float(np.rad2deg(trace["pair_progress_rad"].max())),
             substep_contacts_validated=substeps_verified,
             support_preserved=bool(trace["supported"].all()),
+            walk_moving_speed_m_s=float(moving_speed.mean()) if len(moving_speed) else None,
+            walk_peak_speed_p95_m_s=float(np.quantile(walk_speed, .95)) if len(walk_speed) else None,
+            walk_pelvis_tilt_p95_deg=float(np.quantile(pelvis_tilt[:walk_end], .95)),
+            manipulation_pelvis_tilt_p95_deg=float(np.quantile(pelvis_tilt[trace["grasped"]], .95))
+            if trace["grasped"].any() else None,
+            first_stroke_reopenings=len(reopenings),
+            first_stroke_worst_reopening_deg=float(reopening_deg.max()) if len(reopening_deg) else None,
             max_base_shift_mm=float(base_shift.max()),
             max_base_tilt_deg=float(tilt.max()), min_pelvis_height_m=float(trace["root_trans_offset"][:,2].min()),
             max_table_force_n=float(trace["table_robot_force_n"].max()),
