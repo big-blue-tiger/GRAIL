@@ -210,6 +210,15 @@ def inspect_episode(path, episode, plot):
         if "loaded_close_progress_rad" in trace:
             metrics.update(loaded_advance_deg=float(np.rad2deg(trace["loaded_close_progress_rad"][-1])),
                            air_open_s=first(trace["opened_after_withdrawal"]))
+            if "hinge_speed_rad_s" in trace:
+                closing_speed = -np.rad2deg(trace["hinge_speed_rad_s"])
+                loaded = trace["close_load"] & (closing_speed > 0.)
+                metrics["loaded_hinge_closing_speed_p95_deg_s"] = (
+                    float(np.quantile(closing_speed[loaded], .95)) if loaded.any() else None)
+            pinch_time = metrics["pinch_s"]
+            finish_time = metrics["finish_under_load_s"]
+            metrics["pinch_to_finish_s"] = (finish_time - pinch_time
+                                           if pinch_time is not None and finish_time is not None else None)
         if "settled_after_open" in trace:
             metrics["settled_after_open_s"] = first(trace["settled_after_open"])
         if "open_setup_error_m" in trace:
@@ -231,6 +240,10 @@ def inspect_episode(path, episode, plot):
             if arm:
                 rates = np.diff(degrees[:,arm],axis=0)/np.diff(t)[:,None]
                 metrics["peak_right_arm_joint_speed_deg_s"] = float(np.abs(rates).max()) if len(rates) else None
+                if "opened_after_withdrawal" in trace:
+                    after_open = trace["opened_after_withdrawal"][:-1]
+                    metrics["post_open_arm_peak_deg_s"] = (
+                        float(np.abs(rates[after_open]).max()) if after_open.any() else None)
         if "foot_force_w" in trace and "ankle_velocity_w" in trace:
             loaded = trace["foot_force_w"][:,:,2]>5.
             slip = np.linalg.norm(trace["ankle_velocity_w"][:,:,:2],axis=2)*loaded

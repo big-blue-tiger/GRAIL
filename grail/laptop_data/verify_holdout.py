@@ -227,7 +227,8 @@ def verify_opening_measurement(trace, contract, path):
 def rollout_quality(episodes):
     fields = ("walk_moving_speed_m_s", "walk_short_step_fraction", "walk_lr_mean_step_difference_m",
               "walk_pelvis_tilt_p95_deg", "manipulation_pelvis_tilt_p95_deg",
-              "peak_right_arm_joint_speed_deg_s", "max_base_shift_mm", "air_open_s")
+              "peak_right_arm_joint_speed_deg_s", "loaded_hinge_closing_speed_p95_deg_s", "pinch_to_finish_s",
+              "post_open_arm_peak_deg_s", "max_base_shift_mm", "air_open_s", "settled_after_open_s")
     results = {}
     for name in fields:
         values = [row[name] for row in episodes if row.get(name) is not None]
