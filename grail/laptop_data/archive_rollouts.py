@@ -1,0 +1,93 @@
+"""Archive independent Isaac laptop rollouts as 15 fps videos and measured traces."""
+import argparse
+from datetime import date
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+
+from grail.laptop_data.inspect_policy import inspect_episode
+from grail.laptop_data.replay import render
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def publish(directory, usd_dir, output, day, task, description, version):
+    report_path = directory / "evaluation.json"
+    report = json.loads(report_path.read_text())
+    if (not report.get("checkpoint") or report["scene_check"] or report["demonstrations_loaded"]
+            or report["teacher_observation_present"]):
+        raise ValueError("Archive a trained policy evaluated without its reference motions")
+    candidates = {}
+    for episode in report["episodes"]:
+        if not episode["success"]:
+            continue
+        asset, case = episode["asset"], episode["case"]
+        trace = directory / f"{asset}_{case:03d}.npz"
+        if trace.name != episode["trace"]:
+            raise ValueError(f"Unexpected trace name for {asset} case {case}")
+        metrics = inspect_episode(trace, episode, plot=False)
+        peak = metrics.get("peak_right_arm_joint_speed_deg_s")
+        # Prefer measured opening and then the least abrupt successful motion.
+        key = (metrics.get("air_open_s") is None, float("inf") if peak is None else peak, case)
+        if asset not in candidates or key < candidates[asset][0]:
+            candidates[asset] = (key, trace, episode, metrics)
+
+    output.mkdir(parents=True, exist_ok=True)
+    for asset, (_, trace, episode, metrics) in sorted(candidates.items()):
+        stem = f"{day:%Y%m%d}_{description}-{asset}_v{version:02d}"
+        video_name, trace_name, report_name = (f"{stem}.{suffix}" for suffix in ("mp4", "npz", "json"))
+        metadata = dict(task=task, checkpoint=report["checkpoint"],
+                        checkpoint_sha256=report.get("checkpoint_sha256"),
+                        checkpoint_iteration=report.get("checkpoint_iteration"),
+                        evaluations_per_asset=report["by_asset"], seed=report["seed"],
+                        action_selection=report.get("action_selection"), demonstrations_loaded=False,
+                        episode={**episode, "trace": trace_name}, measured_metrics=metrics,
+                        video=video_name, video_fps=15, npz_sha256=digest(trace),
+                        source_evaluation=os.path.relpath(report_path, output))
+        recorded = output / report_name
+        if recorded.exists() and json.loads(recorded.read_text()) != metadata:
+            raise FileExistsError(f"Archive version already describes a different evaluation: {recorded}")
+
+        with TemporaryDirectory(prefix=".laptop-rollout-", dir=output) as pending:
+            stage = Path(pending)
+            # Render from the archived trace so a stale preview cannot override it.
+            ready = (recorded.is_file() and (output / video_name).is_file()
+                     and (output / trace_name).is_file() and digest(output / trace_name) == metadata["npz_sha256"])
+            if not ready:
+                archived_trace = stage / trace_name
+                shutil.copy2(trace, archived_trace)
+                render(archived_trace, usd_dir, cpu=True, render_hz=15)
+                movie = archived_trace.with_name(archived_trace.stem + "_cpu_15hz_views.mp4")
+                if movie.stat().st_size == 0:
+                    raise ValueError(f"Replay did not write a video for {trace}")
+                archived_trace.replace(output / trace_name)
+                movie.replace(output / video_name)
+                meta_file = stage / report_name
+                meta_file.write_text(json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+                meta_file.replace(recorded)
+        print(output / video_name, flush=True)
+    missing = sorted(report["by_asset"].keys() - candidates.keys())
+    if missing:
+        print(f"No successful rollouts to archive for {', '.join(missing)}", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--usd-dir", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--date", required=True, type=date.fromisoformat)
+    parser.add_argument("--task", required=True, choices=("close_only", "walk_close"))
+    parser.add_argument("--description", required=True)
+    parser.add_argument("--version", required=True, type=int)
+    args = parser.parse_args()
+    if Path(args.description).name != args.description or not args.description.strip() or args.version < 1:
+        parser.error("Use a descriptive filename segment and a positive version")
+    publish(args.directory.resolve(), args.usd_dir.resolve(), args.output.resolve(), args.date,
+            args.task, args.description, args.version)
