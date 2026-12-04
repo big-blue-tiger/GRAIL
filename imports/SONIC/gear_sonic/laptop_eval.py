@@ -68,6 +68,23 @@ def verified_base_checkpoint(contract, override):
     return base
 
 
+def read_scene_geometry(path, assets):
+    geometry = json.loads(path.read_text())
+    if not isinstance(geometry, dict) or set(geometry) != set(assets):
+        raise ValueError("Scene geometry must contain the three calibrated laptop assets")
+    for asset, scene in geometry.items():
+        for key, size in (("hinge", 3), ("grip", 3), ("stance", 2)):
+            values = np.asarray(scene[key], dtype=float)
+            if values.shape != (size,) or not np.isfinite(values).all():
+                raise ValueError(f"Invalid {key} for laptop {asset}")
+        if scene.get("stance_alignment") != "front":
+            raise ValueError(f"Scene geometry must describe the front operating stance for {asset}")
+        stations = np.asarray(scene.get("stations", []), dtype=float)
+        if stations.size and (stations.ndim != 2 or stations.shape[1] != 4 or not np.isfinite(stations).all()):
+            raise ValueError(f"Invalid height, angle and station entries for {asset}")
+    return geometry
+
+
 def run(args):
     from isaaclab.app import AppLauncher
     from gear_sonic.utils.config_utils import register_rl_resolvers
@@ -86,7 +103,9 @@ def run(args):
         with initialize_config_dir(config_dir=str(Path(__file__).parent / "config"), version_base="1.1"):
             cfg = compose(config_name="base", overrides=[
                 "+exp=manager/universal_token/distill/laptop_walk_close"])
-        contract = dict(assets=["00006", "00014", "00015"], geometry=None, pregrasp_pose=None)
+        assets = ["00006", "00014", "00015"]
+        geometry = read_scene_geometry(args.scene_geometry, assets) if args.scene_geometry is not None else None
+        contract = dict(assets=assets, geometry=geometry, pregrasp_pose=None)
         cfg.experiment_dir = str(args.out)
     cfg.headless = True
     cfg.seed = args.seed
@@ -311,6 +330,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--checkpoint", type=Path)
     group.add_argument("--check-scene", action="store_true", help="Eight steps with an open hand for integration checks")
+    parser.add_argument("--scene-geometry", type=Path,
+                        help="Use saved scene-only calibration for a front-stance --check-scene run")
     parser.add_argument("--base-checkpoint", type=Path)
     parser.add_argument("--usd-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -326,6 +347,8 @@ if __name__ == "__main__":
     args.usd_dir = args.usd_dir.resolve()
     if args.cases_per_asset < 1:
         parser.error("--cases-per-asset must be positive")
+    if args.scene_geometry is not None and not args.check_scene:
+        parser.error("--scene-geometry requires --check-scene; policy runs use the checkpoint geometry")
     if args.sample_actions and not args.checkpoint:
         parser.error("--sample-actions requires --checkpoint")
     if args.record_decoder_input and not args.checkpoint:
