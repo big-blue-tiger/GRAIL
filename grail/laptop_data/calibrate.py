@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 
-def run(out, scale_source_friction=False, release_angle=3.):
+def run(out, scale_source_friction=True, release_angle=3.):
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade
     from isaacsim.core.api import World
     from isaacsim.core.prims import Articulation, RigidPrim
@@ -124,7 +124,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--release-angle",type=float,default=3.)
-    parser.add_argument("--scale-source-friction",action="store_true")
+    parser.add_argument("--scale-source-friction", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     from isaacsim import SimulationApp
     app = SimulationApp({"headless": True, "active_gpu": args.gpu,

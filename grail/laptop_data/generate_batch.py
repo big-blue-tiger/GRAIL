@@ -1,7 +1,7 @@
 """Generate versioned Kimodo laptop candidates while reusing the frozen model."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -13,6 +13,23 @@ import sys
 import numpy as np
 
 from grail.laptop_data import reference
+
+
+@contextmanager
+def device_slot(path):
+    """Let an independent Isaac evaluation reserve the same surviving device."""
+    if path is None:
+        yield
+        return
+    with path.open("a") as slot:
+        fcntl.flock(slot,fcntl.LOCK_EX)
+        yield
+
+
+def scheduled_assets(assets, path):
+    for asset in assets:
+        with device_slot(path):
+            yield asset
 
 
 def finish_trial(opts, directory, model_name):
@@ -30,6 +47,7 @@ def finish_trial(opts, directory, model_name):
         if part.get("command"):
             part["command"] = [v.replace(str(partial),str(directory)) for v in part["command"]]
     template.update(model=model_name, model_fps=opts.fps, denoising_steps=100,
+                    sampling_device=opts.sampling_device, torch_version=opts.torch_version,
                     batch_code_sha=os.environ.get("LAPTOP_CODE_SHA"))
     template_path.write_text(json.dumps(template,indent=2,allow_nan=False))
     partial.rename(directory)
@@ -48,8 +66,12 @@ def generate(args, pool=None):
     from kimodo.tools import seed_everything
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    model, resolved = load_model("Kimodo-G1-RP-v1", device=device, default_family="Kimodo",
-                                 return_resolved_name=True)
+    slot = getattr(args,"device_lock",None)
+    with device_slot(slot):
+        model, resolved = load_model("Kimodo-G1-RP-v1", device=device, default_family="Kimodo",
+                                     return_resolved_name=True)
+    sampling_device = ("cpu" if device=="cpu" else
+                       str(getattr(torch.cuda.get_device_properties(0),"uuid",os.environ.get("CUDA_VISIBLE_DEVICES",device))))
     if resolved != "kimodo-g1-rp":
         raise ValueError(f"Unexpected Kimodo model {resolved}")
     class PromptCache(torch.nn.Module):
@@ -68,28 +90,41 @@ def generate(args, pool=None):
     model.text_encoder = PromptCache(model.text_encoder)
     converter = MujocoQposConverter(model.skeleton)
     version = hashlib.sha256(Path(reference.__file__).read_bytes()).hexdigest()
+    guide_sha = hashlib.sha256(args.walk_guide.read_bytes()).hexdigest() if args.walk_guide else None
+    guide_library = args.walk_guide is not None and args.walk_guide.suffix == ".json"
     args.out.mkdir(parents=True, exist_ok=True)
     pending = []
     for seed in range(args.first_seed,args.first_seed+args.count):
-        for asset in args.assets:
+        for asset in scheduled_assets(args.assets,slot):
             directory = args.out / f"{asset}_{seed:06d}"
             dst = directory / "reference.npz"
             rejected = directory / "rejected.json"
             if dst.exists() or rejected.exists():
                 saved = json.loads((directory / "template.json").read_text())
-                if saved["generator_sha256"] != version or (saved["asset"],saved["seed"],saved["mode"]) != (
-                        asset, seed, args.mode):
+                if (saved["generator_sha256"] != version or
+                        saved["version"] != reference.WALK_VERSIONS[args.walk_version] or
+                        (saved["asset"],saved["seed"],saved["mode"]) != (asset, seed, args.mode)):
                     raise ValueError(f"{directory} is from a different template or scene")
                 if dst.exists():
                     with np.load(dst) as complete:
                         if complete["dof"].shape[0] != len(complete["timestamps"]):
                             raise ValueError(f"Incomplete trial at {dst}")
+                if guide_sha is not None:
+                    guide = saved["grail_walk_guide"]
+                    if guide.get("library_sha256" if guide_library else "sha256") != guide_sha:
+                        raise ValueError(f"{directory} used a different GRAIL guide")
+                    if guide_library:
+                        entry = args.walk_guide.parent/guide["library_entry"]
+                        if hashlib.sha256(entry.read_bytes()).hexdigest() != guide["sha256"]:
+                            raise ValueError(f"{directory} used a different GRAIL library entry")
                 continue
             # All publication is by directory rename, so a power loss cannot expose
             # a partial reference to a concurrent qualification pass.
             partial = args.out / f".{directory.name}.pending"
             opts = argparse.Namespace(kimodo=args.kimodo, out=partial, asset=asset, mode=args.mode,
-                                      seed=seed, fps=float(model.fps), run=False)
+                                      seed=seed, fps=float(model.fps), run=False,
+                                      walk_version=args.walk_version, walk_guide=args.walk_guide,
+                                      sampling_device=sampling_device,torch_version=str(torch.__version__))
             reference.prepare(opts)
             template_path = partial / "template.json"
             template = json.loads(template_path.read_text())
@@ -134,15 +169,24 @@ if __name__ == "__main__":
     parser.add_argument("--kimodo",type=Path,required=True)
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--mode",choices=("walk_close","close_only"),required=True)
+    parser.add_argument("--walk-version", choices=reference.WALK_VERSIONS, default="v14")
+    parser.add_argument("--walk-guide", type=Path, help="GRAIL guide NPZ or library JSON exported by walk_compare")
     parser.add_argument("--assets",choices=tuple(reference.ASSETS),nargs="+",default=tuple(reference.ASSETS))
     parser.add_argument("--first-seed",type=int,required=True)
     parser.add_argument("--count",type=int,required=True,help="Number of candidates per asset")
     parser.add_argument("--align-workers",type=int,default=0,
                         help="CPU processes to overlap alignment with GPU sampling (0 runs inline)")
+    parser.add_argument("--device-lock",type=Path,
+                        help="Optional shared flock file, released between native candidate samples")
     args = parser.parse_args()
     args.out, args.kimodo = args.out.resolve(), args.kimodo.resolve()
     if args.count < 1 or args.align_workers < 0 or len(set(args.assets))!=len(args.assets):
         parser.error("Use a positive count, nonnegative workers and unique assets")
+    if args.mode == "close_only" and args.walk_version not in {"v14",*reference.FRONT_VERSIONS}:
+        parser.error("close_only supports v14 and the front-facing versions")
+    guided = args.mode == "walk_close" and args.walk_version in reference.GUIDED_WALKS
+    if guided != (args.walk_guide is not None):
+        parser.error("Provide --walk-guide for a guided walk")
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / ".generation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

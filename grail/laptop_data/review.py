@@ -128,6 +128,8 @@ def compare_human(directory, source, ref, stages, physical=False):
 
 
 def review(directory, sheets, human_video=None):
+    from grail.laptop_data.qualify import planted_raise_metrics
+
     ref = np.load(directory / "reference.npz")
     geom = np.load(directory / "geometry.npz")
     t = ref["timestamps"]
@@ -139,14 +141,20 @@ def review(directory, sheets, human_video=None):
            any(s in n for s in ("shoulder", "elbow", "wrist"))]
     wrists = [joints.index("right_wrist_"+j+"_joint") for j in ("roll","pitch","yaw")]
     stage_idx = dict(zip(ref["stage_names"].tolist(), ref["stage_frames"].tolist()))
+    template_path = directory/"template.json"
+    template = json.loads(template_path.read_text()) if template_path.is_file() else {}
+    planted_frame = template.get("walk_approach",{}).get("stop_frame",stage_idx["pregrasp"])
     manipulation = slice(stage_idx["pregrasp"], None)
     speed = np.diff(dof[manipulation][:,arm], axis=0) / np.diff(t[manipulation])[:,None]
     elbow = dof[manipulation,joints.index("right_elbow_joint")]
-    ankles = geom["ankle_xyz"][manipulation,:,:2]
+    ankles = geom["ankle_xyz"][planted_frame:,:,:2]
     report = dict(frames=len(t), fps=float(ref["fps"]), peak_arm_speed_deg_s=float(abs(speed).max()),
         wrist_peak_deg=np.max(abs(dof[manipulation][:,wrists]),axis=0).tolist(),
         elbow_range_deg=[float(elbow.min()),float(elbow.max())],
         planted_ankle_excursion_m=np.linalg.norm(ankles-ankles[:1],axis=-1).max(0).tolist(), stages={})
+    report.update(planted_raise_metrics(ref,template))
+    report["post_pregrasp_right_arm_peak_deg_s"] = report["peak_arm_speed_deg_s"]
+    report["peak_arm_speed_deg_s"] = max(report["peak_arm_speed_deg_s"],report.get("planted_raise_peak_deg_s",0.))
     for stage, i in stage_idx.items():
         report["stages"][stage] = dict(time_s=float(t[i]), wrist_deg=dof[i,wrists].tolist(),
             thumb_to_grip_mm=float(1000*geom["right_hand_thumb_2_link"][i]),
@@ -187,7 +195,6 @@ def review(directory, sheets, human_video=None):
             phase_times = dict(pinch=first_time(active), withdraw=first_time(trace["released"]),
                                outside=first_time(trace["second_press"]),
                                closed=first_time(trace["second_press"] & (abs(trace["hinge_angle_rad"])<=np.deg2rad(1.))))
-            template = json.loads((directory/"template.json").read_text())
             source = template.get("human_reference",{}).get("stage_times_s",{})
             report["measured_phase_times_s"] = phase_times
             report["phase_offset_from_primary_human_s"] = {
@@ -219,7 +226,6 @@ def review(directory, sheets, human_video=None):
     plot_review(directory,ref,geom,stage_idx)
     if human_video is not None:
         if human_video.is_dir():
-            template = json.loads((directory/"template.json").read_text())
             sources = [template["human_reference"],*template.get("human_reference_alternates",[])]
             videos = [human_video/source["filename"] for source in sources]
         else:

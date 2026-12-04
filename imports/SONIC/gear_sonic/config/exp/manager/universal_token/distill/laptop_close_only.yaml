@@ -22,7 +22,19 @@ manager_env:
   _target_: gear_sonic.envs.manager_env.laptop_env.LaptopEnvCfg
   config:
     laptop_mode: close_only
+    laptop_shape_pregrasp: true
+    laptop_guard_pregrasp_opening: true
+    laptop_shape_transfer: false
+    laptop_return_approach_scale_m: null
+    laptop_return_progress_weight: 0.
+    laptop_return_progress_discount: ${algo.config.gamma}
+    laptop_return_turn_bonus: 0.
+    laptop_first_stroke_target_deg: null
+    laptop_turn_lateral_margin_m: null
+    laptop_sync_grasp_teacher: true
+    laptop_sync_transfer_teacher: false
     laptop_independent: false
+    laptop_offline_ground: false
     laptop_assets: ["00015"]
     laptop_usd_dir: ${oc.env:LAPTOP_USD_DIR,/home/GRAIL/data/laptop_grasp_data/close_only/20261203_0c85640_source-friction-bench/usd}
     reference_directory: ${oc.env:LAPTOP_REFERENCE_DIR,/home/GRAIL/data/laptop_grasp_data/close_only/selected}
@@ -60,9 +72,13 @@ algo:
     decoder_distill: false
     compute_aux_loss: true
     clean_teacher_obs_keys: []
-    init_at_random_ep_len: false
+    init_at_random_ep_len: true
     teacher_checkpoint: null
     laptop_bc_scale: 10.
+    laptop_reset_bc_weight: 8.
+    laptop_high_angle_bc_weight: 1.
+    laptop_right_close_bc_weight: 6.
+    laptop_right_transfer_open_bc_weight: 1.
     eval_frequency: 100000
     teacher_termination_loss_override:
       enabled: false

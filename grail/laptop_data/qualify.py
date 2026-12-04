@@ -9,6 +9,26 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 
+def planted_raise_metrics(ref, template):
+    plan = template.get("walk_approach")
+    if not plan:
+        return {}
+    start, end = int(plan["stop_frame"]), int(plan["pregrasp_frame"])
+    if not 0<=start<end<len(ref["timestamps"]):
+        raise ValueError("Invalid planted arm-raise frame range")
+    times = ref["timestamps"][start:end+1]
+    both_arms = [i for i,name in enumerate(ref["dof_names"]) if any(
+        part in name for part in ("shoulder","elbow","wrist"))]
+    angles = np.rad2deg(ref["dof"][start:end+1,both_arms])
+    velocity = np.diff(angles,axis=0)/np.diff(times)[:,None]
+    metrics = {"planted_raise_peak_deg_s":float(np.abs(velocity).max())}
+    if len(velocity)>1:
+        midpoint = .5*(times[1:]+times[:-1])
+        metrics["planted_raise_peak_accel_deg_s2"] = float(
+            np.abs(np.diff(velocity,axis=0)/np.diff(midpoint)[:,None]).max())
+    return metrics
+
+
 def assess(path, args):
     reasons = []
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -38,11 +58,38 @@ def assess(path, args):
         arm_speed = np.abs(np.diff(dof[:,arm],axis=0)/np.diff(t[pre:])[:,None]).max()
         metrics = dict(arm_peak_deg_s=float(arm_speed), wrist_peak_deg=float(abs(dof[:,wrist]).max()),
                        elbow_min_deg=float(dof[:,names.index("right_elbow_joint")].min()))
+        planted_frame = int(template.get("walk_approach",{}).get("stop_frame",pre))
+        metrics.update(planted_raise_metrics(ref,template))
+        metrics["arm_peak_deg_s"] = max(metrics["arm_peak_deg_s"],metrics.get("planted_raise_peak_deg_s",0.))
         with np.load(trace_path) as trace:
             fps = float(trace["fps"])
             angle = np.rad2deg(trace["hinge_angle_rad"])
+            if "table_height" in trace and "base" in template:
+                table_error = np.abs(trace["table_height"]-template["base"][2]).max()
+                metrics["table_height_error_m"] = float(table_error)
+                if table_error > .001:
+                    reasons.append("table height differs from scene")
+            if template.get("mode")=="walk_close":
+                times = trace.get("physics_timestamps",trace["timestamps"])
+                forces = trace.get("physics_finger_forces_w",trace["finger_forces_w"])
+                before = times<t[pre]
+                approach_load = np.linalg.norm(forces[before],axis=-1).max(axis=-1)
+                contact = np.flatnonzero(approach_load>.12)
+                metrics["peak_lid_force_before_pregrasp_n"] = float(approach_load.max(initial=0.))
+                metrics["first_walk_lid_contact_s"] = float(times[before][contact[0]]) if len(contact) else None
+                if len(contact):
+                    reasons.append("lid contact before pregrasp")
             observed_pinch = trace.get("two_face_contact",trace["pinch"])
             first = np.flatnonzero(observed_pinch)
+            metrics["first_measured_pinch_s"] = float(trace["timestamps"][first[0]]) if len(first) else None
+            before_pinch = angle[:first[0]+1] if len(first) else angle
+            if "physics_angle_rad" in trace and "physics_timestamps" in trace:
+                time_limit = trace["timestamps"][first[0]] if len(first) else trace["timestamps"][-1]
+                samples = trace["physics_timestamps"] <= time_limit+1.e-9
+                if samples.any():
+                    before_pinch = np.rad2deg(trace["physics_angle_rad"][samples])
+            initial_angle = float(np.rad2deg(ref["hinge_angle_rad"][0]))
+            metrics["rise_before_pinch_deg"] = float(before_pinch.max()-initial_angle)
             if "turned" in stages and "second_press" not in trace:
                 reasons.append("two-stage physics evidence missing")
             if "second_press" in trace:
@@ -87,11 +134,23 @@ def assess(path, args):
                         reasons.append("no outer fingertip support after opening hand")
             edges = np.diff(np.r_[0, observed_pinch, 0].astype(int))
             runs = np.flatnonzero(edges == -1)-np.flatnonzero(edges == 1)
-            ankles = trace["ankle_xyz"][trace["timestamps"]>=t[pre]]
+            ankles = trace["ankle_xyz"][trace["timestamps"]>=t[planted_frame]]
+            if template.get("stance_alignment") == "front":
+                operation = trace["timestamps"]>=t[pre]
+                pelvis_forward = Rotation.from_quat(trace["root_rot"][operation]).as_matrix()[:,:,0]
+                heading = np.rad2deg(np.arctan2(pelvis_forward[:,1],pelvis_forward[:,0]))
+                root_xy = trace["root_trans_offset"][operation,:2]
+                base_xy = trace["base_pos"][operation,:2]
+                metrics["peak_front_heading_error_deg"] = float(np.abs(heading).max())
+                metrics["peak_front_lateral_error_m"] = float(np.abs(root_xy[:,1]-base_xy[:,1]).max())
+                if ((root_xy[:,0]>=base_xy[:,0]).any()
+                        or metrics["peak_front_heading_error_deg"]>12.
+                        or metrics["peak_front_lateral_error_m"]>.05):
+                    reasons.append("operation stance is off the laptop centerline")
             metrics.update(peak_lid_force_n=float(np.linalg.norm(
                 trace.get("physics_finger_forces_w", trace["finger_forces_w"]),axis=-1).max()),
                 longest_pinch_s=float(runs.max(initial=0)/fps),
-                drop_before_pinch_deg=float(np.rad2deg(ref["hinge_angle_rad"][0])-angle[:first[0]+1].min())
+                drop_before_pinch_deg=float(initial_angle-angle[:first[0]+1].min())
                 if len(first) else None,
                 last_half_second_max_deg=float(abs(angle[-int(np.ceil(.5*fps)):]).max()),
                 ankle_excursion_m=float(np.linalg.norm(ankles[:,:,:2]-ankles[:1,:,:2],axis=-1).max()),
@@ -113,9 +172,30 @@ def assess(path, args):
         reasons.append("elbow hyperextension")
     if metrics["drop_before_pinch_deg"] is None or metrics["drop_before_pinch_deg"]>3.:
         reasons.append("premature closure")
+    if metrics["rise_before_pinch_deg"]>3.:
+        reasons.append("premature opening")
     if metrics["longest_pinch_s"]<.12:
         reasons.append("brief pinch")
     return asset, digest, reasons, metrics
+
+
+def scene_parameters(template):
+    scene = {"seed":template.get("seed")}
+    if "base" in template:
+        scene["base_xyz_m"] = template["base"]
+    if "angles" in template:
+        scene["initial_opening_deg"] = float(np.rad2deg(template["angles"][0]))
+    if "stance_alignment" in template:
+        scene["stance_alignment"] = template["stance_alignment"]
+        scene["stance_heading_deg"] = float(np.rad2deg(template["stance_yaw"]))
+    if template.get("mode")=="walk_close" and "stance_xy" in template and "start_xy" in template:
+        toward = np.asarray(template["stance_xy"])-template["start_xy"]
+        bearing = np.arctan2(toward[1],toward[0])
+        scene.update(radius_m=float(np.linalg.norm(toward)),bearing_deg=float(np.rad2deg(bearing)))
+        if "start_yaw" in template:
+            yaw_error = template["start_yaw"]-bearing
+            scene["heading_jitter_deg"] = float(np.rad2deg(np.arctan2(np.sin(yaw_error),np.cos(yaw_error))))
+    return scene
 
 
 def qualify(args):
@@ -133,17 +213,32 @@ def qualify(args):
             evidence = json.loads(path.with_name("contact_fixture.json").read_text())
             entry["usd_sha256"] = evidence.get("usd_sha256")
             entry["fixture_sha256"] = evidence.get("fixture_sha256")
-        records.append(dict(**entry,reasons=reasons,metrics=metrics))
+            entry["contact_trace_sha256"] = hashlib.sha256(path.with_name("contact_fixture.npz").read_bytes()).hexdigest()
+        template = json.loads(path.with_name("template.json").read_text())
+        records.append(dict(**entry,scene=scene_parameters(template),reasons=reasons,metrics=metrics))
         failures.update(reasons)
         if not reasons and len(selected[key])<args.count:
             selected[key].append(entry)
     counts = {k:len(items) for k,items in selected.items()}
-    report = dict(counts=counts,rejection_counts=dict(failures),trials=records)
+    generation_rejections = []
+    for path in sorted(args.directory.glob("*/rejected.json")):
+        if path.parent.name.startswith("."):
+            continue
+        item = json.loads(path.read_text())
+        if item["asset"] in selected:
+            template = json.loads(path.with_name("template.json").read_text())
+            generation_rejections.append(dict(**item,path=str(path.relative_to(args.directory)),
+                                               scene=scene_parameters(template)))
+    report = dict(counts=counts,rejection_counts=dict(failures),trials=records,
+                  generation_rejections=generation_rejections)
     (args.directory/"qualification.json").write_text(json.dumps(report,indent=2,allow_nan=False))
-    print(json.dumps(dict(counts=counts,rejection_counts=dict(failures))),flush=True)
+    print(json.dumps(dict(counts=counts,rejection_counts=dict(failures),
+                          generation_rejections=len(generation_rejections))),flush=True)
+    if getattr(args,"report_only",False):
+        return
     if min(counts.values())<args.count:
         raise SystemExit("Generate and check additional candidates for the underrepresented assets")
-    manifest = dict(criteria={k:v for k,v in vars(args).items() if k!="directory"},
+    manifest = dict(criteria={k:v for k,v in vars(args).items() if k not in ("directory","report_only")},
                     references=[item for group in selected.values() for item in group])
     tmp = args.directory/"selected.json.tmp"
     tmp.write_text(json.dumps(manifest,indent=2,allow_nan=False))
@@ -155,6 +250,7 @@ if __name__ == "__main__":
     parser.add_argument("directory",type=Path)
     parser.add_argument("--assets",nargs="+",default=["00006","00014","00015"])
     parser.add_argument("--count",type=int,default=100)
+    parser.add_argument("--report-only",action="store_true",help="Report batch quality without publishing selected.json")
     parser.add_argument("--human-sha256",help="Require the identified human demonstration and binary commands")
     parser.add_argument("--max-arm-speed",type=float,default=180.,help="degrees/s during manipulation")
     parser.add_argument("--max-wrist-angle",type=float,default=75.,help="degrees on any wrist axis")

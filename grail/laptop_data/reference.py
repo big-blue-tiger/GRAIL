@@ -8,13 +8,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
-from scipy.optimize import least_squares
+from scipy.interpolate import PchipInterpolator
+from scipy.optimize import least_squares, LinearConstraint, minimize
 from scipy.spatial.transform import Rotation, Slerp
 
 from grail.walk_data_tool.export_kimodo_end_frame import load_kinematics
@@ -22,6 +25,40 @@ from grail.walk_data_tool.export_kimodo_end_frame import load_kinematics
 
 class ReferenceQualityError(ValueError):
     """A generated motion cannot be joined without sliding the planted feet."""
+
+
+# While approaching, bring the upper arm beside the ribs and keep the bent
+# forearm at waist height. Joint order follows G1.arm, using radians.
+WALK_CARRY = np.deg2rad([18.,-8.,-5.,-14.,0.,-12.,4.])
+WALK_PROMPT = ("Walk to the table with natural alternating steps and a small arm swing, "
+               "keep the right upper arm close to the ribs and elbow bent with the hand "
+               "beside the waist throughout the turn, finish the last step and plant "
+               "both feet, pause, then raise the right hand from outside the table edge "
+               "to the starting pose while standing still")
+PACE_WALK_PROMPT = (
+    "Walk toward the table at an unhurried steady pace with equal length left and right steps, "
+    "lift each swing foot clearly with a smooth heel-to-toe step, keep the torso upright and the right "
+    "forearm beside the waist with a small natural arm swing, make one smooth turn into the stance "
+    "with the final steps, settle both feet flat at hip width, then raise the open right hand "
+    "from outside the table edge while standing steadily on both feet"
+)
+STABLE_FRONT_VERSION = "v20-stable-front"
+WALK_VERSIONS = {
+    "v14": "v14-bounded-raise",
+    "v15": "v15-planted-feet",
+    "v16": "v16-reference-pace",
+    "v17": "v17-grail-guided-strides",
+    "v19": "v19-front-facing",
+    "v20": STABLE_FRONT_VERSION,
+}
+FRONT_VERSIONS = {"v19", "v20"}
+GUIDED_WALKS = {"v17", *FRONT_VERSIONS}
+FRONT_PRESS_YAW_ADJUST_DEG = 15.
+LID_EXTENTS = {
+    "00006": ((-.220,-.165,-.0046),(.0033,.165,.0046)),
+    "00014": ((-.195,-.160,0.),(0.,.160,.008)),
+    "00015": ((-.223,-.162,-.007),(.0043,.162,.007)),
+}
 
 
 # base-to-hinge and hinge-to-pinch in the closed lid's frame, metres
@@ -144,7 +181,7 @@ def loaded_fingers(load):
     return np.array([.182*load,.035*np.sqrt(load),.135*load,.038*np.sqrt(load)])
 
 
-def hand_goal(asset, phase, roll_degrees=0., load=0., first_grasp=0.):
+def hand_goal(asset, phase, roll_degrees=0., load=0., first_grasp=0., press_yaw_adjust=0.):
     _, thumb, index = PAD_CONTACT[asset]
     pair = np.array(index)-PAIR_HALF_WIDTH
     pinch = .5*(np.array(thumb)+pair)
@@ -165,6 +202,7 @@ def hand_goal(asset, phase, roll_degrees=0., load=0., first_grasp=0.):
     press = frame(press_normal,press_edge,40.)
     if phase==0.:
         return grasp,pinch,pinch_normal,pair
+    twist = Rotation.from_euler("z",press_yaw_adjust*phase,degrees=True).as_matrix()
     if phase==1.:
         effective = PRESS.copy()
         if load>0.:
@@ -173,7 +211,7 @@ def hand_goal(asset, phase, roll_degrees=0., load=0., first_grasp=0.):
             # Adjust only the normal coordinate. This preserves the target
             # patch when the supporting point moves across a mesh facet.
             effective += press_normal*((np.mean(points,axis=0)-PRESS)@press_normal)
-        return press,effective,press_normal,effective
+        return twist@press,effective,press_normal,effective
     # Retain the demonstrated direction of the unloaded turnover. Selecting
     # a shortest arc directly to a biased near-half-turn can flip its sign.
     neutral = frame(PRESS_NORMAL,-edge,40.)
@@ -181,29 +219,39 @@ def hand_goal(asset, phase, roll_degrees=0., load=0., first_grasp=0.):
     bias = Rotation.from_rotvec(phase*Rotation.from_matrix(neutral.T@press).as_rotvec())
     rot = (turn*bias).as_matrix()
     # No object contact while interpolating between these wrist frames.
-    return rot,(1.-phase)*pinch+phase*PRESS,rot[2],(1.-phase)*pair+phase*PRESS
+    return twist@rot,(1.-phase)*pinch+phase*PRESS,rot[2],(1.-phase)*pair+phase*PRESS
 
 
-def operating_stance(robot, asset, hinge, grip, stages, profile, vary):
+def operating_stance(robot, asset, hinge, grip, stages, profile, vary, front=False):
     targets = []
+    checked = {"preshape", "pinch", "rotate", "low", "above", "outside", "closed"}
+    if front:
+        checked.update(("withdraw","turn","turned"))
     for name, _, angle, offset, _, _ in stages:
-        if name not in ("preshape", "pinch", "rotate", "low", "above", "outside", "closed"):
+        if name not in checked:
             continue
         orient, pad, _, _ = hand_goal(asset,RELEASE_PHASE.get(name,0.),press_roll(name,profile),
-                                      PRESS_LOAD.get(name,0.),float(name in FIRST_GRASP_STAGES))
+                                      PRESS_LOAD.get(name,0.),float(name in FIRST_GRASP_STAGES),
+                                      FRONT_PRESS_YAW_ADJUST_DEG if front else 0.)
         lid = Rotation.from_euler("y",angle)
         targets.append((hinge+lid.apply(grip+offset), lid.as_matrix()@orient, pad))
     candidates = [(-.49,-.31,35),(-.52,-.31,40),(-.47,-.36,45),(-.46,-.31,20),
                   (-.49,-.26,25),(-.51,-.36,45),(-.46,-.36,35),(-.46,-.42,60),
                   (-.46,-.25,20),(-.49,-.30,40),(-.50,-.27,30),(-.45,-.33,30)]
+    if front:
+        # Adjust reach depth for desk height and hinge angle. The pelvis
+        # remains centered on the laptop and faces straight into the table.
+        candidates = [(x,0.,0.) for x in (-.55,-.57,-.53,-.59,-.51,-.61,-.49)]
     best = None
-    for x, y, heading in candidates if vary else candidates[:1]:
+    for x, y, heading in candidates if vary or front else candidates[:1]:
         xy = hinge[:2]+[x, y]
         yaw = np.deg2rad(heading)
         q = robot.standing(xy, yaw)
         errors = []
         for point, target, pad in targets:
             q = robot.reach(q, point, target, pad)
+            if front:
+                q = robot.reach(q, point, target, pad)
             pos, rot = robot.fk(q, "right_wrist_yaw_link")
             errors.append((np.linalg.norm(pos+rot@pad-point),
                            Rotation.from_matrix(target.T@rot).magnitude()))
@@ -308,9 +356,193 @@ class G1:
         return q
 
 
+def _capsule(start, end, radius):
+    count = max(2, int(np.ceil(np.linalg.norm(np.subtract(end,start))/.012))+1)
+    return np.linspace(start,end,count), np.full(count,radius+.006)
+
+
+_open_capsules = [
+    _capsule([.005,-.003,0.],[.125,-.003,0.],.049),
+    _capsule([.065,.011,0.],[.065,.114,0.],.016),
+    *[_capsule([.119,-.005,z],[.217,-.005,z],.017) for z in [-.0285,.0285]],
+]
+OPEN_HAND_POINTS, OPEN_HAND_RADII = [np.concatenate(part) for part in zip(*_open_capsules)]
+
+
+def walk_scene(meta):
+    low, high = np.array(LID_EXTENTS[meta["asset"]])
+    height = meta["base"][2]
+    return (np.array(meta["hinge"]), Rotation.from_euler("y",meta["angles"][0]).as_matrix(),
+            low, high, np.array([-.16,-.65,height-.04]), np.array([.44,.65,height]))
+
+
+def walk_clearances(robot, poses, scene):
+    """Metres of conservative open-hand/forearm clearance to desk and lid."""
+    hinge,lid,lo,hi,table_lo,table_hi = scene
+    wrist=poses[:,:3].copy()
+    rot=Rotation.from_quat(poses[:,3:7]).as_matrix()
+    for i,offset,rest,axis in robot.chains["right_wrist_yaw_link"]:
+        wrist += rot@offset
+        rot = rot@rest@Rotation.from_rotvec(poses[:,7+i,None]*axis).as_matrix()
+        if i==robot.arm[3]:
+            elbow=wrist.copy()
+    forearm = np.linspace(elbow,wrist,18,axis=1)
+    points = np.concatenate([OPEN_HAND_POINTS@rot.transpose(0,2,1)+wrist[:,None,:],forearm],axis=1)
+    radii = np.r_[OPEN_HAND_RADII,np.full(18,.038)]
+    def distance(p,low,high):
+        outside = np.maximum(low-p,p-high)
+        signed = np.linalg.norm(np.maximum(outside,0.),axis=2)+np.minimum(outside.max(axis=2),0.)
+        return (signed-radii).min(axis=1)
+    return np.column_stack([distance(points,table_lo,table_hi),distance((points-hinge)@lid,lo,hi)])
+
+
+def walk_plan(robot, meta, ready):
+    """Author the planted arm raise and choose its outboard intermediate pose."""
+    pre = meta["frames"][meta["stages"].index("pregrasp")]
+    stop = pre-round(1.4*meta["fps"])
+    mid = (stop+pre)//2
+    arm = 7+np.array(robot.arm)
+    carry = robot.standing(meta["stance_xy"],meta["stance_yaw"])
+    carry[arm] = WALK_CARRY
+    scene = walk_scene(meta)
+    best = None
+    # These offsets move the elbow outboard before the open hand crosses the
+    # near desk edge. Evaluate each route at this desk height and lid angle.
+    for degrees in [(10,-16,-24,-13),(4,-14,-30,4),(10,-24,-36,-10),
+                    (0,-16,-24,0),(6,-28,-35,-10),(10,-30,-24,-13)]:
+        middle = .5*(carry+ready)
+        middle[arm[:4]] += np.deg2rad(degrees)
+        route = PchipInterpolator([stop-1,stop,mid,pre,pre+1],
+                                  [carry,carry,middle,ready,ready],axis=0)
+        poses = route(np.linspace(stop,pre,23))
+        gap = walk_clearances(robot,poses,scene).min()
+        score = min(gap,.055)-.00009*np.linalg.norm(degrees)
+        if best is None or score>best[0]:
+            best = score,middle,gap
+    return dict(stop_frame=stop, raise_mid_frame=mid, pregrasp_frame=pre,
+                carry_qpos=carry.tolist(), raise_mid_qpos=best[1].tolist(),
+                raise_proxy_clearance_m=float(best[2]))
+
+
+def read_walk_guide(path):
+    with np.load(path, allow_pickle=False) as data:
+        poses, times = data["qpos_xyzw"], data["timestamps"]
+        if (poses.shape != (len(times), 36) or len(times) < 8 or times[0] != 0.
+                or not np.isfinite(poses).all() or not np.all(np.diff(times) > 0)):
+            raise ValueError(f"Invalid GRAIL walking guide at {path}")
+        distance = np.linalg.norm(poses[-1, :2]-poses[0, :2])
+        if distance < .5:
+            raise ValueError(f"GRAIL walking guide is too short at {path}")
+        meta = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    motion=str(data["source_motion"]), source_sha256=str(data["motion_sha256"]),
+                    distance_m=float(distance), duration_s=float(times[-1]))
+    return poses, times, meta
+
+
+def select_walk_guide(path, distance, turn):
+    path = path.resolve()
+    if path.suffix != ".json":
+        return read_walk_guide(path)[2]
+    contents = path.read_bytes()
+    library = json.loads(contents)["guides"]
+    if not library:
+        raise ValueError(f"Empty GRAIL walk guide library at {path}")
+
+    def score(entry):
+        turn_error = (entry["turn_deg"]-turn+180.)%360.-180.
+        error = ((entry["distance_m"]-distance)/.50)**2 + (turn_error/45.)**2
+        return error,entry["file"]
+
+    chosen = min(library,key=score)
+    _,_, guide = read_walk_guide(path.parent/chosen["file"])
+    if guide["sha256"] != chosen["sha256"]:
+        raise ValueError(f"GRAIL guide changed since library export: {guide['path']}")
+    guide.update(library_sha256=hashlib.sha256(contents).hexdigest(),library_entry=chosen["file"])
+    return guide
+
+
+def guided_walk_keyframes(robot, meta, start, carry, last_walk):
+    source, clock, _ = read_walk_guide(Path(meta["grail_walk_guide"]["path"]))
+    source_delta = source[-1, :2]-source[0, :2]
+    target_delta = carry[:2]-start[:2]
+    turn = np.arctan2(target_delta[1],target_delta[0])-np.arctan2(source_delta[1],source_delta[0])
+    rotate = Rotation.from_euler("z", turn)
+    scale = np.linalg.norm(target_delta)/np.linalg.norm(source_delta)
+    frames = np.arange(round(.28*meta["fps"]), last_walk-round(.15*meta["fps"]),
+                       max(1,round(.31*meta["fps"])))
+    u = frames/meta["walk_approach"]["stop_frame"]
+    times = u*clock[-1]
+    guide = PchipInterpolator(clock, source[:, 7:], axis=0)(times)
+    positions = PchipInterpolator(clock, source[:, :3], axis=0)(times)
+    positions[:, :2] = start[:2] + scale*rotate.apply(
+        np.c_[positions[:, :2]-source[0, :2], np.zeros(len(positions))])[:, :2]
+    # Fit the change in heading relative to the source around the same
+    # sampled path. Preserve the source roll and pitch in between.
+    rotation = rotate*Rotation.from_quat(source[:, 3:7])
+    yaw = rotation.as_euler("xyz")[:, 2]
+    corrections = np.unwrap([meta["start_yaw"]-yaw[0], meta["stance_yaw"]-yaw[-1]])
+    ease = u*u*(3.-2.*u)
+    offset = corrections[0]+ease*(corrections[1]-corrections[0])
+    corrected = Rotation.from_euler("z",offset)*Slerp(clock,rotation)(times)
+    positions[:, 2] += (1.-ease)*(start[2]-source[0,2])+ease*(carry[2]-source[-1,2])
+    # Keep the recorded arm swing until the approach enters the desk area.
+    # The native Kimodo raised hand constraints take over after standing.
+    fade = np.clip((u-.62)/.29,0.,1.)
+    fade *= fade*(3.-2.*fade)
+    arm = np.array(robot.arm)
+    guide[:, arm] += fade[:, None]*(carry[7+arm]-guide[:, arm])
+    return np.column_stack([positions, corrected.as_quat(), guide]), frames.tolist()
+
+
+def walk_arm_constraints(robot, meta, start_pose, ready):
+    plan = meta["walk_approach"]
+    stop, mid, pre = [plan[k] for k in ("stop_frame","raise_mid_frame","pregrasp_frame")]
+    carry = np.array(plan["carry_qpos"])
+    middle = np.array(plan["raise_mid_qpos"])
+    n = meta["overlap_frames"]
+    full_frames = [0,stop-n,stop,mid,pre,pre+n-1]
+    full_poses = np.stack([start_pose,carry,carry,middle,ready,ready])
+    if "grail_walk_guide" in meta:
+        guide, guide_frames = guided_walk_keyframes(robot,meta,start_pose,carry,stop-n)
+        full_poses = np.vstack([full_poses[:1],guide,full_poses[1:]])
+        full_frames = [0,*guide_frames,*full_frames[1:]]
+        meta["walk_approach"]["grail_guide_frames"] = guide_frames
+    # Kimodo's right-hand mask constrains the wrist rotation and both G1
+    # hand-chain positions. Its implicit root/heading samples must follow
+    # the actual fan approach, in the walk-start frame after conversion.
+    start = np.array(meta["start_xy"])
+    path = np.array(meta["stance_xy"])-start
+    turn = np.arctan2(np.sin(meta["stance_yaw"]-meta["start_yaw"]),
+                      np.cos(meta["stance_yaw"]-meta["start_yaw"]))
+    arm = 7+np.array(robot.arm)
+    ee_frames, ee_poses = [], []
+    walk_hand_guides = [] if "grail_walk_guide" in meta else [
+        (.32,[7,-9,0,35,0,-3,0]),(.56,[13,-9,-5,12,0,-8,2]),
+        (.74,[18,-8,-5,-8,0,-12,4]),(.90,np.rad2deg(WALK_CARRY))]
+    for u, angles in walk_hand_guides:
+        progress = u*u*(3.-2.*u)
+        blend = np.clip((u-.40)/.60,0.,1.)
+        yaw = meta["start_yaw"]+turn*blend*blend*(3.-2.*blend)
+        pose = robot.standing(start+progress*path,yaw)
+        pose[arm] = np.deg2rad(angles)
+        ee_frames.append(round(u*(stop-n)))
+        ee_poses.append(pose)
+    # Hand-only guides on either side of the midpoint keep the lift clear
+    # while Kimodo supplies the natural shoulder, torso and planted feet.
+    route = PchipInterpolator([stop-1,stop,mid,pre,pre+1],
+                              [carry,carry,middle,ready,ready],axis=0)
+    for frame in [(stop+mid)//2,(mid+pre)//2]:
+        ee_frames.append(frame)
+        ee_poses.append(route(frame))
+    return full_poses, full_frames, np.stack(ee_poses), ee_frames
+
+
 def template(args, g1):
     rng = np.random.default_rng(args.seed)
     walk = args.mode == "walk_close"
+    walk_version = getattr(args, "walk_version", "v14")
+    front = walk_version in FRONT_VERSIONS
+    press_yaw_adjust = FRONT_PRESS_YAW_ADJUST_DEG if front else 0.
     base = np.r_[rng.uniform(-.05, .05, 2), rng.uniform(.70, .80)] if walk else np.array([0., 0., .75])
     theta = np.deg2rad(rng.uniform(60, 90) if walk else 75.)
     hinge = base + ASSETS[args.asset][0]
@@ -365,7 +597,7 @@ def template(args, g1):
     stages = [(s,robot_times[s],angle,(np.array(offset)-inset*int(s not in FIRST_GRASP_STAGES)).tolist(),opening,contact)
               for s,angle,offset,opening,contact in poses_by_stage]
     frames, poses, labels, angles, offsets, fingers, contacts = [], [], [], [], [], [], []
-    stance, final_yaw, stance_error = operating_stance(g1,args.asset,hinge,grip,stages,profile,walk)
+    stance, final_yaw, stance_error = operating_stance(g1,args.asset,hinge,grip,stages,profile,walk,front)
     start = stance.copy()
     yaw = final_yaw
     if walk:
@@ -373,12 +605,19 @@ def template(args, g1):
         direction = np.deg2rad(rng.uniform(-75, 75))
         start -= distance * np.array([np.cos(direction), np.sin(direction)])
         yaw = direction + np.deg2rad(rng.uniform(-6, 6))
-        walk_sec = distance / .64 + .55
+        # The 300 GRAIL walks have a median moving pelvis speed of .484 m/s.
+        # The v14 native samples averaged .668 m/s on the first ten paired seeds.
+        nominal_pace = .46 if walk_version in {"v16",*GUIDED_WALKS} else .64
+        travel_s = distance / nominal_pace + .55
+        if walk_version in GUIDED_WALKS:
+            walk_guide = select_walk_guide(args.walk_guide,distance,np.rad2deg(final_yaw-yaw))
+            travel_s = max(travel_s, walk_guide["duration_s"]*distance/walk_guide["distance_m"])
+        walk_sec = travel_s + round(1.4*args.fps)/args.fps
     q = g1.standing(stance, final_yaw)
     for name, sec, angle, offset, finger, contact in stages:
         lid = Rotation.from_euler("y", angle).as_matrix()
         orient, pad, _, _ = hand_goal(args.asset,RELEASE_PHASE.get(name,0.),press_roll(name,profile),
-                                      PRESS_LOAD.get(name,0.),float(name in FIRST_GRASP_STAGES))
+                                      PRESS_LOAD.get(name,0.),float(name in FIRST_GRASP_STAGES),press_yaw_adjust)
         target = lid@orient
         for _ in range(4):
             q = g1.reach(q.copy(),hinge+lid@(grip+offset),target,pad)
@@ -404,7 +643,7 @@ def template(args, g1):
         contacts.insert(0, 0)
         offsets.insert(0, offsets[0])
     commands = [int(s in ("engage","pinch","settle","rotate","low")) for s in labels]
-    return np.array(poses), dict(version="v12-inboard-index", asset=args.asset, mode=args.mode, seed=args.seed,
+    meta = dict(version=WALK_VERSIONS[walk_version], asset=args.asset, mode=args.mode, seed=args.seed,
         frames=frames, stages=labels, angles=angles, offsets=offsets,
         fingers=fingers, finger_commands=commands, contacts=contacts, hinge=hinge.tolist(), grip=grip.tolist(),
         pad_contact_fraction=travel, thumb_pad_wrist=thumb, index_pad_wrist=index,
@@ -416,13 +655,20 @@ def template(args, g1):
         human_reference_alternates=[ALTERNATE_REFERENCE], residual_angle_rad=low,
         second_press=dict(profile=profile,seat_roll_deg=seat_roll,drive_roll_deg=drive_roll,
                           seat_inset_m=seat_inset,terminal_roll_deg=drive_roll+2.5,
-                          terminal_inset_m=.00065,terminal_pitch_deg=30.,
+                          terminal_inset_m=.00065,terminal_pitch_deg=30.,yaw_adjust_deg=press_yaw_adjust,
                           loaded_joints_rad=loaded_fingers(1.).tolist()),
         operation_stage_times_s=robot_times,
         free_motion=dict(turn_filter_s=.12,turn_blend_s=.30,terminal_hold_s=.17),
         base=base.tolist(), start_xy=start.tolist(), start_yaw=yaw, fps=args.fps,
         stance_xy=stance.tolist(), stance_offset_xy=(stance-hinge[:2]).tolist(),
-        stance_yaw=final_yaw, stance_error_m_rad=stance_error)
+        stance_yaw=final_yaw, stance_error_m_rad=stance_error, stance_alignment="front" if front else "oblique")
+    if walk:
+        meta["overlap_frames"] = max(3,round(.25*args.fps))
+        meta["walk_approach"] = walk_plan(g1,meta,poses[labels.index("pregrasp")])
+        meta["walk_approach"]["nominal_pace_m_s"] = nominal_pace
+        if walk_version in GUIDED_WALKS:
+            meta["grail_walk_guide"] = walk_guide
+    return np.array(poses),meta
 
 
 def prepare(args):
@@ -433,21 +679,24 @@ def prepare(args):
     meta["kimodo_root"] = str(args.kimodo)
     meta["segments"] = []
 
-    def segment(name, directory, poses, indices, xy, yaw, prompt, seed):
+    def segment(name, directory, poses, indices, xy, yaw, prompt, seed, right_hand=None):
         target = args.out/directory
         target.mkdir(parents=True, exist_ok=True)
-        canonical = poses.copy()
         basis = Rotation.from_euler("z", yaw)
-        canonical[:, :3] = basis.inv().apply(poses[:, :3] - np.r_[xy, 0.])
-        canonical[:, 3:7] = (basis.inv() * Rotation.from_quat(poses[:, 3:7])).as_quat()
-        # Kimodo computes a trajectory smoother even when only joint rotations
-        # are requested. Pad short sparse key lists, then take the real poses.
-        padded = np.pad(canonical, ((4,4),(0,0)), mode="edge")
-        motion = converter.qpos_to_motion_dict(padded.astype(np.float32),
-            source_fps=args.fps, root_quat_w_first=False)
-        constraints = [dict(type="fullbody", frame_indices=list(map(int,indices)),
-            local_joints_rot=axis_angle(motion["local_rot_mats"][4:-4]).tolist(),
-            root_positions=motion["root_positions"][4:-4].tolist())]
+        def constraint(kind, world_poses, frame_indices):
+            canonical = world_poses.copy()
+            canonical[:,:3] = basis.inv().apply(world_poses[:,:3]-np.r_[xy,0.])
+            canonical[:,3:7] = (basis.inv()*Rotation.from_quat(world_poses[:,3:7])).as_quat()
+            # Kimodo computes a trajectory smoother even for sparse key lists.
+            padded = np.pad(canonical,((4,4),(0,0)),mode="edge")
+            motion = converter.qpos_to_motion_dict(padded.astype(np.float32),
+                source_fps=args.fps,root_quat_w_first=False)
+            return dict(type=kind,frame_indices=list(map(int,frame_indices)),
+                        local_joints_rot=axis_angle(motion["local_rot_mats"][4:-4]).tolist(),
+                        root_positions=motion["root_positions"][4:-4].tolist())
+        constraints = [constraint("fullbody",poses,indices)]
+        if right_hand is not None:
+            constraints.append(constraint("right-hand",*right_hand))
         load_constraints_lst(constraints, skeleton)
         (target/"constraints.json").write_text(json.dumps(constraints, allow_nan=False))
         count = int(indices[-1])+1
@@ -464,13 +713,14 @@ def prepare(args):
     indices = np.array(meta["frames"])
     if args.mode == "walk_close":
         pre = meta["stages"].index("pregrasp")
-        stop = indices[pre]
-        overlap = max(3, round(.25*args.fps))
-        meta["overlap_frames"] = overlap
-        segment("walk", "segments/walk", q[[0,pre,pre,pre]],
-                [0,stop-overlap,stop,stop+overlap-1], meta["start_xy"], meta["start_yaw"],
-                "Walk to the laptop table, turn to face its right front corner, stop, plant both feet and stand still.", args.seed)
-        segment("operate", "segments/operate", q[pre:], indices[pre:]-stop,
+        operate_start = indices[pre]
+        full,full_at,hands,hands_at = walk_arm_constraints(g1,meta,q[0],q[pre])
+        meta["walk_approach"]["right_hand_frames"] = hands_at
+        paced_versions = {WALK_VERSIONS[v] for v in {"v16",*GUIDED_WALKS}}
+        walk_prompt = PACE_WALK_PROMPT if meta["version"] in paced_versions else WALK_PROMPT
+        segment("walk", "segments/walk",full,full_at,meta["start_xy"],meta["start_yaw"],
+                walk_prompt,args.seed,right_hand=(hands,hands_at))
+        segment("operate", "segments/operate", q[pre:], indices[pre:]-operate_start,
                 meta["stance_xy"], meta["stance_yaw"], PROMPT, args.seed+1)
     else:
         segment("operate", ".", q, indices, meta["start_xy"], meta["start_yaw"], PROMPT, args.seed)
@@ -537,7 +787,7 @@ def join_walk_samples(out):
     # residual moves the operation relative to its table-centred origin.
     residual = shift * min(1., .010/max(np.linalg.norm(shift),1.e-9))
     residual_yaw = np.clip(turn, -.025, .025)
-    end = pre-n
+    end = meta["walk_approach"]["stop_frame"]-n
     ramp = np.clip((np.arange(len(walk))-max(0,end-round(meta["fps"]))) /
                    max(1,min(end,round(meta["fps"]))), 0., 1.)
     ramp *= ramp*(3.-2.*ramp)
@@ -574,7 +824,219 @@ def join_walk_samples(out):
         walk_correction_xyz=(shift-residual).tolist(), walk_correction_yaw_rad=float(turn-residual_yaw),
         operate_correction_xyz=(-residual).tolist(), operate_correction_yaw_rad=float(-residual_yaw),
         stance_root_error_world=root_error.tolist())
+    planted = ankles(walk[meta["walk_approach"]["stop_frame"]:pre+1])
+    meta["join"]["walk_raise_ankle_drift_m"] = float(np.linalg.norm(planted-planted[0],axis=2).max())
     path.write_text(json.dumps(meta, indent=2, allow_nan=False))
+
+
+def guard_walk_arm(q, robot, meta, ready):
+    """Repair a missed native hand guide on the sampled pelvis and torso."""
+    plan = meta["walk_approach"]
+    stop,mid,pre = [plan[k] for k in ("stop_frame","raise_mid_frame","pregrasp_frame")]
+    arm = 7+np.array(robot.arm)
+    scene = walk_scene(meta)
+    carry = np.array(plan["carry_qpos"])[arm]
+    lifted = np.array(plan["raise_mid_qpos"])[arm]
+    route = PchipInterpolator([stop-1,stop,mid,pre,pre+1],[carry,carry,lifted,ready[arm],ready[arm]],axis=0)
+    target = route(np.maximum(np.arange(pre),stop))
+    original = q[:pre,arm].copy()
+    raw_gap = walk_clearances(robot,q[:pre],scene)
+    margin = np.array([.015,.025])
+    bad = np.flatnonzero(np.min(raw_gap-margin,axis=1)<0.)
+    final_gap = raw_gap.copy()
+    if not len(bad):
+        return np.zeros_like(original),raw_gap,final_gap
+
+    # Find one small correction per continuous near-contact sweep. Searching
+    # in the real scene frame also handles leftward and rightward approaches
+    # without hard-coding a side or a seed. No component may change by more
+    # than 14 degrees; large changes belong in native hand constraints.
+    width = max(3,round(.40*meta["fps"]))
+    groups = np.split(bad,np.flatnonzero(np.diff(bad)>2*width)+1)
+    directions = [np.r_[v,np.zeros(3)] for v in (
+        [-1,0,0,0], [0,-1,0,0], [0,0,-1,0], [0,0,0,-1],
+        [-1,-.5,0,0], [-1,0,-.5,0], [0,-1,-.5,0],
+        [-1,-.6,-.6,0], [-1,0,0,-.5], [0,-1,0,-.5])]
+    directions.extend(np.array(v) for v in (
+        [-1,0,1,-1,0,0,0], [-1,-.5,1,-1,0,-1,1],
+        [-1,-.5,1,-1,-.7,-1,1], [-1,.5,-1,-1,.7,-1,-1]))
+    for group in groups:
+        ids = np.arange(max(0,group[0]-width),min(pre,group[-1]+width+1))
+        distance = np.maximum(np.maximum(group[0]-ids,ids-group[-1]),0)
+        u = np.clip(1.-distance/width,0.,1.)
+        taper = (u*u*(3.-2.*u))[:,None]
+        # Keep the measured start and pregrasp boundary continuous.
+        taper *= np.clip(np.minimum(ids,pre-ids)[:,None]/width,0.,1.)
+        source = q[ids].copy()
+        baseline = np.min(final_gap[ids]-margin)
+        best_score,best_arm,best_gap = baseline,None,None
+        for degrees in (5.,9.,14.):
+            amplitude = np.deg2rad(degrees)
+            guided = np.clip(target[ids]-original[ids],-amplitude,amplitude)
+            alternatives = [guided]
+            for direction in directions:
+                delta = amplitude*direction
+                alternatives.extend((delta,-delta))
+            for delta in alternatives:
+                trial = source.copy()
+                trial[:,arm] = np.clip(original[ids]+taper*delta,
+                                       np.array(robot.bounds)[robot.arm,0],
+                                       np.array(robot.bounds)[robot.arm,1])
+                gaps = walk_clearances(robot,trial,scene)
+                score = np.min(gaps-margin)
+                if score>best_score:
+                    best_score,best_arm,best_gap = score,trial[:,arm],gaps
+                if score>=0.:
+                    break
+            if best_score>=0.:
+                break
+        if best_arm is not None:
+            q[np.ix_(ids,arm)] = best_arm
+            final_gap[ids] = best_gap
+    return q[:pre,arm]-original,raw_gap,final_gap
+
+
+def smooth_planted_raise(q, robot, meta, fps):
+    """Fit offending arm joints between the anchored stop and pregrasp poses."""
+    stop = meta["walk_approach"]["stop_frame"]
+    pre = meta["walk_approach"]["pregrasp_frame"]
+    joints = robot.arm+[robot.names.index(robot.names[j].replace("right_","left_",1)) for j in robot.arm]
+    arm = 7+np.asarray(joints)
+    frames = np.arange(stop-1,pre+2)
+    source = q[np.ix_(frames,arm)].copy()
+    # Fix two samples on each side, so the velocity on entry and exit is
+    # included in the acceleration constraints. Units are radians/sample.
+    identity = np.eye(len(frames))
+    velocity = np.diff(identity,axis=0)[1:-1]
+    accel = np.diff(identity,n=2,axis=0)
+    matrix = np.vstack([velocity,accel])
+    limits = np.r_[np.full(len(velocity),np.deg2rad(150.)/fps),
+                   np.full(len(accel),np.deg2rad(900.)/fps**2)]
+    fixed = source.copy()
+    fixed[2:-2] = 0.
+    bias = matrix@fixed
+    linear = matrix[:,2:-2]
+    curvature = accel[:,2:-2]
+    hessian = np.eye(len(frames)-4)+8.*curvature.T@curvature
+    rhs = source[2:-2]-8.*curvature.T@(accel@fixed)
+    for j,idx in enumerate(arm):
+        if np.all(abs(matrix@source[:,j])<=limits+1.e-9):
+            continue
+        lo,hi = robot.bounds[joints[j]]
+        candidate = np.linalg.solve(hessian,rhs[:,j])
+        if (np.any(abs(linear@candidate+bias[:,j])>limits+1.e-9)
+                or np.any(candidate<lo) or np.any(candidate>hi)):
+            constraint = LinearConstraint(linear,-limits-bias[:,j],limits-bias[:,j])
+            def objective(x):
+                return .5*x@(hessian@x)-rhs[:,j]@x, hessian@x-rhs[:,j]
+            result = minimize(objective,candidate,method="SLSQP",jac=True,
+                bounds=[(lo,hi)]*len(candidate),constraints=[constraint],
+                options=dict(ftol=1.e-11,maxiter=160))
+            candidate = result.x
+            if not result.success or np.any(abs(linear@candidate+bias[:,j])>limits+1.e-7):
+                raise ReferenceQualityError(f"Infeasible planted raise for {robot.names[joints[j]]}: {result.message}")
+        q[stop+1:pre,idx] = candidate
+    return joints,q[np.ix_(frames,arm)]-source
+
+
+def project_planted_reference(data, robot, meta):
+    """Update the measured hand fields in the same frames as the arm edit."""
+    arm = np.asarray(robot.arm)
+    q = np.column_stack([data["root_trans_offset"],data["root_rot"],data["dof"]])
+    stop,pre = (meta["walk_approach"][k] for k in ("stop_frame","pregrasp_frame"))
+    ids = np.arange(stop+1,pre)
+    def wrists():
+        p,r = zip(*(robot.fk(q[i],"right_wrist_yaw_link") for i in ids))
+        return np.array(p),Rotation.from_matrix(np.stack(r))
+    p0,r0 = wrists()
+    joints,delta = smooth_planted_raise(q,robot,meta,float(data["fps"]))
+    p1,r1 = wrists()
+    change = r1*r0.inv()
+    hinge = data["hinge_xyz"]
+    def hand_angle():
+        offset = data["right_pinch_proxy_xyz"][ids]-hinge
+        return np.arctan2(offset[:,2],-offset[:,0])
+    before = hand_angle()
+    for key in ("right_pinch_proxy_xyz","right_thumb_pad_xyz","right_index_pad_xyz","right_middle_pad_xyz"):
+        data[key][ids] = p1+change.apply(data[key][ids]-p0)
+    for key in ("right_palm_normal_xyz","right_pinch_axis_xyz"):
+        data[key][ids] = change.apply(data[key][ids])
+    data["corrected_hand_angle_rad"][ids] += hand_angle()-before
+    data["right_ik_target_error_m"][ids] = np.linalg.norm(
+        data["right_pinch_proxy_xyz"][ids]-data["right_ik_target_xyz"][ids],axis=1)
+    data["dof"][np.ix_(ids,joints)] = q[np.ix_(ids,7+np.array(joints))]
+    data["walk_arm_correction_rad"][ids] = (
+        data["dof"][np.ix_(ids,arm)]-data["raw_dof"][np.ix_(ids,arm)])
+    data["walk_desk_lid_clearance_m"][ids] = walk_clearances(robot,q[ids],walk_scene(meta))
+    data["planted_raise_frames"] = np.arange(stop-1,pre+2)
+    data["planted_raise_delta_rad"] = delta
+    data["planted_raise_joint_names"] = np.array([robot.names[j] for j in joints])
+
+
+def plant_feet(data, robot, meta):
+    """Remove planted foot drift without changing the pelvis or either hand."""
+    support = meta.get("walk_approach")
+    if support is None:
+        support = meta.setdefault("planted_operation", {})
+    stop = support.get("stop_frame", 0)
+    fps = float(data["fps"])
+    start = max(0, stop - round(.20*fps))
+    end = stop + max(1, round(.12*fps)) + 1
+    poses = np.column_stack([data["root_trans_offset"], data["root_rot"], data["dof"]])
+    gain = np.ones(len(poses)) if stop == 0 else np.clip(
+        (np.arange(len(poses))-start)/max(1,stop-start), 0., 1.)
+    gain = gain**3*(10.-15.*gain+6.*gain**2)
+    for side in ("left", "right"):
+        link = f"{side}_ankle_roll_link"
+        joints = np.array([joint[0] for joint in robot.chains[link]])
+        columns = joints+7
+        lower, upper = np.asarray(robot.bounds)[joints].T
+        original = [robot.fk(pose, link) for pose in poses[start:]]
+        positions, rotations = map(np.stack, zip(*original))
+        station = slice(stop-start, end-start)
+        anchor = np.median(positions[station], axis=0)
+        headings = Rotation.from_matrix(rotations[station]).as_euler("xyz")[:, 2]
+        heading = np.arctan2(np.sin(headings).mean(), np.cos(headings).mean())
+        flat = Rotation.from_euler("z", heading)
+        delta = (Rotation.from_matrix(rotations).inv()*flat).as_rotvec()
+        rotations = (Rotation.from_matrix(rotations)*Rotation.from_rotvec(
+            gain[start:, None]*delta)).as_matrix()
+        positions += gain[start:, None]*(anchor-positions)
+        errors = []
+        for i, (point, orientation) in enumerate(zip(positions, rotations), start):
+            pose = poses[i]
+            native = pose[columns].copy()
+
+            def residual(angles):
+                pose[columns] = angles
+                xyz, basis = robot.fk(pose, link)
+                rotation_error = Rotation.from_matrix(orientation.T@basis).as_rotvec()
+                return np.r_[xyz-point, .07*rotation_error, .0008*(angles-native)]
+
+            result = least_squares(residual, np.clip(native, lower, upper),
+                                   bounds=(lower, upper), max_nfev=32)
+            pose[columns] = result.x
+            errors.append(np.linalg.norm(robot.fk(pose, link)[0]-point))
+        if max(errors) > .012:
+            raise ReferenceQualityError(f"{side} support foot target residual {max(errors):.3f} m")
+        support[f"{side}_planted_ankle_xyz_m"] = anchor.tolist()
+        support[f"{side}_support_target_max_error_m"] = float(max(errors))
+    data["dof"] = poses[:, 7:]
+    support["foot_blend_start_frame"] = start
+
+
+def keep_pelvis_front(q, meta, pregrasp):
+    """Blend onto the centerline at the planted raise and preserve sagittal motion."""
+    weight = np.ones(len(q))
+    if "walk_approach" in meta:
+        stop = meta["walk_approach"]["stop_frame"]
+        u = np.clip((np.arange(len(q))-stop)/(pregrasp-stop),0.,1.)
+        weight = u**3*(10.-15.*u+6.*u**2)
+    orientation = Rotation.from_quat(q[:,3:7])
+    forward = orientation.as_matrix()[:,:,0]
+    heading = np.arctan2(forward[:,1],forward[:,0])
+    q[:,3:7] = (Rotation.from_euler("z",-weight*heading)*orientation).as_quat()
+    q[:,1] += weight*(meta["base"][1]-q[:,1])
 
 
 def settle_free_motion(q, upper, stages, frames, fps, settings):
@@ -633,14 +1095,16 @@ def align(args):
     offsets = np.stack([np.interp(t, ktime, col) for col in np.array(meta["offsets"]).T], axis=1)
     expected = np.interp(t, ktime, meta["angles"])
     stages = meta["stages"]
-    if meta.get("version") != "v12-inboard-index":
-        raise ValueError("Regenerate the inboard-index template before projection")
+    locked_front = meta.get("version") == STABLE_FRONT_VERSION
+    if meta.get("version") not in WALK_VERSIONS.values():
+        raise ValueError("Use a supported template or reproject a native v13 sample")
     phase = np.interp(t,ktime,[RELEASE_PHASE.get(s,0.) for s in stages])
     rolls=np.interp(t,ktime,[press_roll(s,meta["second_press"]["profile"]) for s in stages])
     loads=np.interp(t,ktime,[PRESS_LOAD.get(s,0.) for s in stages])
     inboard=np.interp(t,ktime,[float(s in FIRST_GRASP_STAGES) for s in stages])
+    press_yaw_adjust = meta["second_press"].get("yaw_adjust_deg",0.)
     relative_rot, pad, normals, pair = map(np.stack,zip(*[
-        hand_goal(meta["asset"],u,b,l,g) for u,b,l,g in zip(phase,rolls,loads,inboard)]))
+        hand_goal(meta["asset"],u,b,l,g,press_yaw_adjust) for u,b,l,g in zip(phase,rolls,loads,inboard)]))
 
     def measure(poses):
         hands = [robot.fk(pose, "right_wrist_yaw_link") for pose in poses]
@@ -687,6 +1151,8 @@ def align(args):
             if name.startswith("left_") and any(
                 part in name for part in ("shoulder", "elbow", "wrist"))]
     pre = frames[stages.index("pregrasp")]
+    if locked_front:
+        keep_pelvis_front(q,meta,pre)
     enter_stages = [stages.index(s) for s in ("pregrasp", "preshape")]
     enter_frames = frames[enter_stages]
     enter_poses = keyposes[enter_stages][:, arm].copy()
@@ -703,10 +1169,11 @@ def align(args):
 
     previous = enter_poses[0].copy()
     velocity = np.zeros_like(previous)
-    step = np.deg2rad([180.]*7+[70.]*3)/fps
+    arm_rate = 160. if locked_front else 180.
+    step = np.deg2rad([arm_rate]*7+[70.]*3)/fps
     accel = np.deg2rad([1500.]*7+[480.]*3)/fps**2
     joint_limits = robot.upper_limits
-    approach = max(1, round(.9*fps))
+    approach = max(1, round((.20 if meta["mode"]=="walk_close" else .90)*fps))
     for i in range(max(0, pre - approach), len(q)):
         active = np.clip(1. + (i - pre) / approach, 0., 1.)
         active = active * active * (3. - 2. * active)
@@ -732,6 +1199,13 @@ def align(args):
 
         q[i, arm] += active * (next_pose - q[i, arm])
         q[i, left] += active * (keyposes[-1, left] - q[i, left])
+    walk_diagnostics = {}
+    if meta["mode"]=="walk_close":
+        delta,_,after = guard_walk_arm(q,robot,meta,keyposes[stages.index("pregrasp")])
+        right_arm = 7+np.array(robot.arm)
+        walk_diagnostics = dict(walk_arm_correction_rad=q[:pre,right_arm]-raw_q[:pre,right_arm],
+            walk_guard_delta_rad=delta, walk_raw_desk_lid_clearance_m=walk_clearances(
+                robot,raw_q[:pre],walk_scene(meta)), walk_desk_lid_clearance_m=after)
     source_frame = settle_free_motion(q,arm,stages,frames,fps,meta["free_motion"])
     # Store target diagnostics on the same clock as the hand after release.
     source_t = source_frame/fps
@@ -797,7 +1271,7 @@ def align(args):
     base = np.broadcast_to(meta["base"], (len(q), 3))
     grasp = hinge + Rotation.from_euler("y", anchored).apply(
         np.broadcast_to(grip, base.shape))
-    np.savez_compressed(args.out / "reference.npz", fps=fps, timestamps=t,
+    data = dict(fps=fps, timestamps=t,
         asset=meta["asset"], root_trans_offset=q[:, :3], root_rot=q[:, 3:7],
         dof=q[:, 7:], dof_names=robot.names, base_pos=base,
         base_quat_xyzw=np.tile([0., 0., 0., 1.], (len(q), 1)),
@@ -815,20 +1289,149 @@ def align(args):
         right_pad_separation_m=np.linalg.norm(index-thumb, axis=1),
         right_pad_normal_gap_m=np.einsum("ij,ij->i", index-thumb, axis),
         finger_command=commands, hand_closure=commands.astype(np.float32),
-        stage_names=meta["stages"], stage_frames=frames)
+        stage_names=meta["stages"], stage_frames=frames, **walk_diagnostics)
+    if meta["mode"]=="walk_close":
+        project_planted_reference(data,robot,meta)
+        if meta["version"] != WALK_VERSIONS["v14"]:
+            plant_feet(data, robot, meta)
+            if meta["version"] == WALK_VERSIONS["v19"] or locked_front:
+                from grail.laptop_data.ground_walk import correct_support
+                try:
+                    contacts = correct_support(data,robot,meta["walk_approach"]["stop_frame"])
+                except ValueError as error:
+                    raise ReferenceQualityError(str(error)) from error
+                meta["walk_grounding"] = dict(contacts=contacts)
+            (args.out/"template.json").write_text(json.dumps(meta, indent=2, allow_nan=False))
+    elif locked_front:
+        plant_feet(data,robot,meta)
+        (args.out/"template.json").write_text(json.dumps(meta,indent=2,allow_nan=False))
+    np.savez_compressed(args.out/"reference.npz",**data)
+
+
+def stabilize_front(args):
+    """Re-align a v19 native Kimodo sample with a stable frontal pelvis."""
+    src, dst = args.source.resolve(), args.out
+    if dst.exists() or src in dst.parents:
+        raise ValueError("Use a new directory outside the v19 source trial")
+    meta = json.loads((src/"template.json").read_text())
+    if meta["version"] != WALK_VERSIONS["v19"] or meta["stance_alignment"] != "front":
+        raise ValueError("Expected a v19 frontal trial")
+    inputs = ("template.json", "sample.csv", "sample_example/meta.json",
+              "reference.npz", "keyframes.npz")
+    meta["frontal_source"] = dict(path=str(src), version=meta["version"], code_sha=meta["code_sha"],
+        sha256={name:hashlib.sha256((src/name).read_bytes()).hexdigest() for name in inputs})
+    meta.update(version=STABLE_FRONT_VERSION, kimodo_root=str(args.kimodo),
+        generator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        code_sha=os.environ.get("LAPTOP_CODE_SHA") or subprocess.check_output(
+            ["git","rev-parse","HEAD"],cwd=Path(__file__).resolve().parent,text=True).strip())
+    dst.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent,prefix=".frontal-") as tmp:
+        trial = Path(tmp)/dst.name
+        trial.mkdir()
+        for key in ("keyframes.npz","sample.csv"):
+            shutil.copy2(src/key,trial/key)
+        shutil.copytree(src/"sample_example",trial/"sample_example")
+        (trial/"template.json").write_text(json.dumps(meta,indent=2,allow_nan=False))
+        align(argparse.Namespace(out=trial,kimodo=args.kimodo))
+        trial.rename(dst)
+
+
+def stabilize(args):
+    """Build a paired v15 trial from a published v14 native sample."""
+    src, dst = args.source.resolve(), args.out
+    if dst.exists() or src in dst.parents:
+        raise ValueError("Use a new output directory outside the v14 source trial")
+    meta = json.loads((src/"template.json").read_text())
+    if (meta["version"], meta["mode"]) != (WALK_VERSIONS["v14"], "walk_close"):
+        raise ValueError("Expected a v14 walk_close source trial")
+    with np.load(src/"reference.npz", allow_pickle=False) as saved:
+        data = dict(saved)
+    plant_feet(data, G1(args.kimodo), meta)
+    files = ("template.json", "reference.npz", "keyframes.npz", "sample.csv")
+    checksums = {name: hashlib.sha256((src/name).read_bytes()).hexdigest() for name in files}
+    meta["planting_source"] = dict(path=str(src), version=meta["version"],
+                                   code_sha=meta["code_sha"], sha256=checksums)
+    meta.update(version=WALK_VERSIONS["v15"], generator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                code_sha=os.environ.get("LAPTOP_CODE_SHA") or subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True).strip())
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".planting-") as tmp:
+        trial = Path(tmp)/dst.name
+        trial.mkdir()
+        for name in ("keyframes.npz", "sample.csv"):
+            shutil.copy2(src/name, trial/name)
+        (trial/"template.json").write_text(json.dumps(meta, indent=2, allow_nan=False))
+        np.savez_compressed(trial/"reference.npz", **data)
+        trial.rename(dst)
+
+
+def reproject(args):
+    """Reuse a published v13 trial with exact preservation outside the raise."""
+    src = args.source.resolve()
+    dst = args.out
+    if dst.exists() or src in dst.parents:
+        raise ValueError("Use a new output directory outside the v13 source trial")
+    meta = json.loads((src/"template.json").read_text())
+    if (meta["version"],meta["mode"]) != ("v13-walk-arm","walk_close"):
+        raise ValueError("Expected a v13 walk_close source trial")
+    with np.load(src/"reference.npz",allow_pickle=False) as saved:
+        data = dict(saved)
+    native = np.loadtxt(src/"sample.csv",delimiter=",",ndmin=2)
+    if native.shape != (len(data["timestamps"]),36) or not np.allclose(
+            native[:,7:],data["raw_dof"],rtol=0.,atol=1.e-7):
+        raise ValueError("Joined native sample does not match the source reference")
+    start = Rotation.from_euler("z",meta["start_yaw"])
+    root = start.apply(native[:,:3])+np.r_[meta["start_xy"],0.]
+    orientation = start*Rotation.from_quat(native[:,[4,5,6,3]])
+    if (not np.allclose(root,data["raw_root_trans_offset"],rtol=0.,atol=1.e-7)
+            or (orientation.inv()*Rotation.from_quat(data["raw_root_rot"])).magnitude().max()>1.e-7):
+        raise ValueError("Native walk world transform differs from the v13 reference")
+    project_planted_reference(data,G1(args.kimodo),meta)
+    dst.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent,prefix=".raise-") as tmp:
+        stage = Path(tmp)/"trial"
+        stage.mkdir()
+        for name in ("keyframes.npz","sample.csv"):
+            shutil.copy2(src/name,stage/name)
+        for name in ("segments","sample_example"):
+            shutil.copytree(src/name,stage/name)
+        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        inputs = ["template.json","reference.npz","sample.csv","keyframes.npz"]
+        for segment in meta["segments"]:
+            inputs.extend(f"{segment['directory']}/{name}" for name in
+                          ("sample.csv","sample.npz","constraints.json"))
+        meta["reprojection"] = dict(source_directory=str(src),source_version=meta["version"],
+            source_code_sha=meta["code_sha"],source_generator_sha256=meta["generator_sha256"],
+            input_sha256={name:digest(src/name) for name in inputs})
+        meta.update(version="v14-bounded-raise",kimodo_root=str(args.kimodo),
+            generator_sha256=digest(Path(__file__)),code_sha=os.environ.get("LAPTOP_CODE_SHA") or
+            subprocess.check_output(["git","rev-parse","HEAD"],cwd=Path(__file__).resolve().parent,text=True).strip())
+        (stage/"template.json").write_text(json.dumps(meta,indent=2,allow_nan=False))
+        np.savez_compressed(stage/"reference.npz",**data)
+        stage.rename(dst)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "align"))
+    parser.add_argument("command", choices=("prepare", "align", "reproject", "stabilize", "stabilize_front"))
+    parser.add_argument("--source", type=Path, help="Published native trial for revision")
     parser.add_argument("--kimodo", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--asset", choices=ASSETS, default="00015")
     parser.add_argument("--mode", choices=("close_only", "walk_close"), default="close_only")
+    parser.add_argument("--walk-version", choices=WALK_VERSIONS, default="v14")
+    parser.add_argument("--walk-guide", type=Path, help="GRAIL guide NPZ or library JSON exported by walk_compare")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fps", type=float, default=30.)
     parser.add_argument("--run", action="store_true")
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.kimodo = args.kimodo.resolve()
-    (prepare if args.command == "prepare" else align)(args)
+    if args.mode == "walk_close" and args.walk_version in GUIDED_WALKS and args.walk_guide is None:
+        parser.error("Guided walks require --walk-guide")
+    if args.mode == "close_only" and args.walk_version not in {"v14",*FRONT_VERSIONS}:
+        parser.error("close_only supports v14 and the front-facing versions")
+    if args.command in ("reproject", "stabilize", "stabilize_front") and args.source is None:
+        parser.error(f"{args.command} requires --source")
+    {"prepare":prepare,"align":align,"reproject":reproject,"stabilize":stabilize,
+     "stabilize_front":stabilize_front}[args.command](args)

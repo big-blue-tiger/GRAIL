@@ -72,12 +72,12 @@ def make_link(stage, source, package, name, link, body_pos, geo_shift, mass, mat
         reference(collider, package, hull.GetPath())
         UsdShade.MaterialBindingAPI.Apply(collider).Bind(material, materialPurpose="physics")
         collider.AddAppliedSchema("PhysxCollisionAPI")
-        collider.CreateAttribute("physxCollision:contactOffset", Sdf.ValueTypeNames.Float).Set(.001)
-        collider.CreateAttribute("physxCollision:restOffset", Sdf.ValueTypeNames.Float).Set(0.)
+        collider.CreateAttribute("physxCollision:contactOffset", Sdf.ValueTypeNames.Float, custom=False).Set(.001)
+        collider.CreateAttribute("physxCollision:restOffset", Sdf.ValueTypeNames.Float, custom=False).Set(0.)
     return prim
 
 
-def build(asset_dir, out, *, scale_source_friction=False):
+def build(asset_dir, out, *, scale_source_friction=True):
     meta = json.loads((asset_dir / "articulation.json").read_text())
     package_path = asset_dir / "object.usdz"
     source = Usd.Stage.Open(str(package_path))
@@ -129,7 +129,7 @@ def build(asset_dir, out, *, scale_source_friction=False):
                         ("dynamicFrictionEffort", dynamic),
                         ("viscousFrictionCoefficient", .015)):
         joint.GetPrim().CreateAttribute("physxJointAxis:angular:" + attr,
-                                        Sdf.ValueTypeNames.Float).Set(value)
+                                        Sdf.ValueTypeNames.Float, custom=False).Set(value)
     stage.GetRootLayer().Save()
     return list(hinge)
 
@@ -138,7 +138,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=ROOT / "data/laptop")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--scale-source-friction",action="store_true")
+    parser.add_argument("--scale-source-friction", action=argparse.BooleanOptionalAction, default=True,
+                        help="Scale each source hinge's friction torques by the imported lid mass ratio")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for asset_id in ASSET_IDS:

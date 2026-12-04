@@ -34,13 +34,15 @@ def trial_data(path, dt):
             initial_angle=ref["hinge_angle_rad"][0],base=metadata["base"],grip=metadata["grip"],
             hinge=(np.asarray(metadata["hinge"])-metadata["base"]).tolist(),
             stance=(ref["root_trans_offset"][pre,:2]-metadata["hinge"][:2]).tolist(),
+            stance_alignment=metadata.get("stance_alignment","oblique"),
             ts=t,expected=ref["expected_angle_rad"])
 
 
-def replay_batch(env, manager, trials, fixture_hash):
+def replay_batch(env, manager, trials, fixture_hash, offline_ground=False):
     import torch
     from gear_sonic.envs.manager_env.laptop_task import TIP_LINKS
 
+    print(f"Resetting fixture for {len(trials)} environments",flush=True)
     env.reset()
     task = env.command_manager.get_term("motion")
     robot = task.robot
@@ -56,19 +58,7 @@ def replay_batch(env, manager, trials, fixture_hash):
         return tensor(np.stack([np.pad(trial[name],((0,steps-length),(0,0)),mode="edge")
                                 for trial,length in zip(trials,lengths)],axis=1))
     task.grip[:], task.hinge[:], task.stance_offset[:] = field("grip"), field("hinge"), field("stance")
-    base = field("base")
-    root = task.laptop.data.default_root_state.clone()
-    root[:,:3] = base+env.scene.env_origins
-    root[:,2] += .001
-    task.laptop.write_root_state_to_sim(root)
-    task.start_base[:] = root[:,:3]
-    angle = field("initial_angle")[:,None]
-    task.laptop.write_joint_state_to_sim(angle, torch.zeros_like(angle))
-    task.best_angle[:] = task.start_angle[:] = angle[:,0]
-    table = task.table.data.default_root_state.clone()
-    table[:,:3] = env.scene.env_origins+tensor([.14,0.,-.02])
-    table[:,2] += base[:,2]
-    task.table.write_root_state_to_sim(table)
+    task.reset_laptop_scene(field("base"), field("initial_angle"), task.env_ids)
     states = timeline("root")
     states[:,:,:3] += env.scene.env_origins
     body_q, body_qd, travel = timeline("q"), timeline("qd"), timeline("hand")
@@ -90,6 +80,7 @@ def replay_batch(env, manager, trials, fixture_hash):
     frames = {}
     substep_forces = []
     substep_angles = []
+    print(f"Replaying {steps} physics steps for {trials[0]['path'].parent.name}",flush=True)
     for i in range(steps):
         robot.write_root_state_to_sim(states[i])
         robot.write_joint_state_to_sim(body_q[i],body_qd[i],joint_ids=body_ids)
@@ -109,6 +100,8 @@ def replay_batch(env, manager, trials, fixture_hash):
         frame["finger_target_rad"] = hand_q[i]
         for name,value in frame.items():
             frames.setdefault(name,[]).append(value)
+        if (i+1) % (100*env.cfg.decimation)==0:
+            print(f"Contact fixture step {i+1}/{steps}",flush=True)
     data = {name: torch.stack(values).cpu().numpy() for name,values in frames.items()}
     physics_forces = torch.stack(substep_forces).cpu().numpy()
     physics_angles = torch.stack(substep_angles).cpu().numpy()
@@ -127,7 +120,11 @@ def replay_batch(env, manager, trials, fixture_hash):
             asset=trial["asset"],dof_names=robot.joint_names,kind="physical_rollout",force_links=TIP_LINKS)
         report = dict(reference=str(path), reference_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
             usd_sha256=hashlib.sha256((Path(manager.laptop_usd_dir)/(trial["asset"]+".usda")).read_bytes()).hexdigest(),
-            fixture_sha256=fixture_hash, control_hz=1/env.step_dt,
+            fixture_sha256=fixture_hash, control_hz=1/env.step_dt, physics_hz=1/env.physics_dt,
+            device=str(env.device), ground="local_physx_plane" if offline_ground else "isaac_ground_asset",
+            scene_seed=env.cfg.seed, batch_size=env.num_envs, batch_env_index=idx,
+            replicate_physics=env.cfg.scene.replicate_physics,
+            env_origin_xyz=env.scene.env_origins[idx].cpu().tolist(),
             finger_mode=manager.finger_primitive.primitive_action_map.right.get("mode","discrete"),
             gap_to_expected_deg=float(abs(np.rad2deg(trace["hinge_angle_rad"]-np.interp(
                 ts,trial["ts"],trial["expected"]))).max()), pinch_frames=int(trace["pinch"].sum()),
@@ -148,6 +145,8 @@ def inspect(args):
     files = [args.reference]
     package = Path(__file__).parent
     digest = hashlib.sha256()
+    digest.update(f"scene_seed={args.seed}/separate_physics={args.separate_physics}"
+                  f"/device={args.device}/offline_ground={args.offline_ground}".encode())
     for file in (Path(__file__), package/"envs/manager_env/laptop_env.py",
                  package/"envs/manager_env/laptop_task.py", package/"envs/manager_env/robots/g1.py",
                  package/"config/exp/manager/universal_token/distill/laptop_close_only.yaml"):
@@ -157,6 +156,10 @@ def inspect(args):
         if not args.asset:
             raise ValueError("Select an asset for directory evaluation")
         files = sorted(args.reference.glob(args.asset+"_*/reference.npz"))
+        if args.first_seed is not None or args.last_seed is not None:
+            first = args.first_seed if args.first_seed is not None else -float("inf")
+            last = args.last_seed if args.last_seed is not None else float("inf")
+            files = [p for p in files if first<=json.loads(p.with_name("template.json").read_text())["seed"]<=last]
         if not files:
             raise ValueError("No generated references in "+str(args.reference))
         digest.update((args.usd_dir/(args.asset+".usda")).read_bytes())
@@ -183,23 +186,39 @@ def inspect(args):
     manager = cfg.manager_env.config
     OmegaConf.set_struct(manager,False)
     manager.laptop_independent = True
+    manager.laptop_offline_ground = args.offline_ground
     first = trial_data(files[0],float(manager.sim_dt))
     key = first["asset"]
     manager.laptop_assets = [key]
     manager.laptop_usd_dir = str(args.usd_dir)
-    manager.laptop_geometry = {key:{name:first[name] for name in ("hinge","grip","stance")}}
+    geometry_keys = ("hinge","grip","stance","stance_alignment")
+    manager.laptop_geometry = {key:{name:first[name] for name in geometry_keys}}
     manager.pregrasp_pose = dict(root_wxyz=first["root"][0,:7].tolist(),
         body_rad=dict(zip(first["names"],first["q"][0].tolist())),finger_travel=first["initial_travel"].tolist())
+    if args.device == "cpu":
+        # On CPU PhysX the tabletop stays at its spawned height. Open the
+        # fixture at the requested height before the first simulation step.
+        heights = [json.loads(p.with_name("template.json").read_text())["base"][2] for p in files]
+        if not np.allclose(heights, first["base"][2], rtol=0., atol=1e-6):
+            raise ValueError("Run CPU tabletop fixtures at one height per invocation")
+        manager.laptop_fixture_start = dict(base=first["base"], angle_rad=float(first["initial_angle"]))
     env_cfg = custom_instantiate(cfg.manager_env)
     env_cfg.sim.device = args.device
+    env_cfg.seed = args.seed
+    if args.separate_physics:
+        env_cfg.scene.replicate_physics = False
+    print(f"Building {cfg.num_envs} Isaac fixture environments for {key} on {args.device}",flush=True)
     env = ManagerBasedRLEnv(cfg=env_cfg)
+    print("Fixture scene ready",flush=True)
     try:
         for start in range(0,len(files),env.num_envs):
             batch = [trial_data(p,env.physics_dt) for p in files[start:start+env.num_envs]]
             if any(t["asset"]!=key or t["names"]!=first["names"] for t in batch):
                 raise ValueError("Every trial in a batch must use the same laptop and robot")
+            if any(t["stance_alignment"]!=first["stance_alignment"] for t in batch):
+                raise ValueError("Every trial in the fixture must use the same stance alignment")
             batch += [batch[-1]] * (env.num_envs-len(batch))
-            replay_batch(env,manager,batch,fixture_hash)
+            replay_batch(env,manager,batch,fixture_hash,args.offline_ground)
     finally:
         env.close()
 
@@ -209,16 +228,33 @@ if __name__ == "__main__":
     p.add_argument("reference",type=Path)
     p.add_argument("--usd-dir",type=Path,required=True)
     p.add_argument("--device",default="cuda:0")
+    p.add_argument("--seed",type=int,default=0,help="Isaac scene seed recorded with each measured contact trace")
+    p.add_argument("--separate-physics",action="store_true",
+                   help="Import each environment's USD physics directly instead of replicating the first articulation")
+    p.add_argument("--offline-ground", action="store_true",
+                   help="Use a local PhysX ground plane with the configured friction")
     p.add_argument("--asset",choices=("00006","00014","00015"))
+    p.add_argument("--first-seed",type=int,help="First seed to verify in a published batch, inclusive")
+    p.add_argument("--last-seed",type=int,help="Last seed to verify in a published batch, inclusive")
     p.add_argument("--batch-size",type=int,default=16)
     args = p.parse_args()
     if args.batch_size < 1:
         p.error("--batch-size must be positive")
+    if args.first_seed is not None and args.last_seed is not None and args.first_seed>args.last_seed:
+        p.error("--first-seed must not exceed --last-seed")
     args.reference, args.usd_dir = args.reference.resolve(), args.usd_dir.resolve()
     from isaaclab.app import AppLauncher
     sys.argv = sys.argv[:1]
     app = AppLauncher(headless=True, device=args.device).app
     try:
         inspect(args)
+    except Exception:
+        import os
+        import traceback
+        traceback.print_exc()
+        # Some Kit versions exit directly from close() and mask the error code.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
     finally:
         app.close()

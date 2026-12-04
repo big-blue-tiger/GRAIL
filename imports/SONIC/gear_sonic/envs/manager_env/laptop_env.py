@@ -10,9 +10,11 @@ from isaaclab.assets import ArticulationCfg
 from isaaclab.envs import mdp
 from isaaclab.managers import ObservationGroupCfg, ObservationTermCfg, RewardTermCfg, TerminationTermCfg
 from isaaclab.sensors import ContactSensorCfg, FrameTransformerCfg
+from isaaclab.terrains import TerrainImporter
 from isaaclab.utils import configclass
 
 from gear_sonic.envs.manager_env.laptop_task import (
+    FRONT_HEADING_TOLERANCE_DEG, FRONT_LATERAL_TOLERANCE_M,
     LaptopCommandCfg, TIP_LINKS, laptop_state, task_done, task_reward, teacher_obs,
 )
 from gear_sonic.envs.manager_env.modular_tracking_env_cfg import ModularTrackingEnvCfg
@@ -53,6 +55,27 @@ class LaptopTerminations:
     task = TerminationTermCfg(func=task_done)
 
 
+class LaptopLocalGround(TerrainImporter):
+    """A local PhysX ground plane using the configured ground material."""
+
+    def import_ground_plane(self, name, size=(2.e6, 2.e6)):
+        from isaacsim.core.utils.stage import get_current_stage
+        from pxr import UsdGeom, UsdPhysics
+
+        path = f"{self.cfg.prim_path}/{name}"
+        stage = get_current_stage()
+        plane = UsdGeom.Plane.Define(stage, path)
+        plane.CreateAxisAttr("Z")
+        plane.CreateWidthAttr(size[0])
+        plane.CreateLengthAttr(size[1])
+        UsdPhysics.CollisionAPI.Apply(plane.GetPrim())
+        self.terrain_prim_paths.append(path)
+        if self.cfg.physics_material is not None:
+            material_path = f"{self.cfg.prim_path}/physicsMaterial"
+            self.cfg.physics_material.func(material_path, self.cfg.physics_material)
+            sim.bind_physics_material(path, material_path, stage=stage)
+
+
 class LaptopEnvCfg(ModularTrackingEnvCfg):
     @property
     def wrapper_type(self):
@@ -70,6 +93,8 @@ class LaptopEnvCfg(ModularTrackingEnvCfg):
                          rewards=empty("laptop_env.LaptopRewards"), terminations=empty("laptop_env.LaptopTerminations"),
                          events=empty("mdp.events.EventCfg"), curriculum=empty("mdp.curriculum.CurriculumCfg"),
                          recorders=empty("mdp.recorders.RecordersCfg"))
+        if config.get("laptop_offline_ground", False):
+            self.scene.terrain.class_type = LaptopLocalGround
         self.observations.policy = SceneObservation()
         self.observations.critic = ValueObservation()
         self.observations.privileged_obs = SceneObservation()
@@ -88,6 +113,12 @@ class LaptopEnvCfg(ModularTrackingEnvCfg):
             init_state=ArticulationCfg.InitialStateCfg(pos=(0.,0.,.751), joint_pos={"hinge": 1.309}),
             actuators={},
         )
+        fixture = config.get("laptop_fixture_start")
+        if fixture is not None:
+            x, y, z = fixture["base"]
+            self.scene.table.init_state.pos = (.14, 0., z - .02)
+            self.scene.laptop.init_state.pos = (x, y, z + .001)
+            self.scene.laptop.init_state.joint_pos = {"hinge": fixture["angle_rad"]}
         self.scene.replicate_physics = len(paths) == 1
         self.scene.contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*_ankle_roll_link",
                                                     history_length=0, track_air_time=False)
@@ -161,13 +192,27 @@ class LaptopWrapper(ManagerEnvWrapper):
             hand_frame_targets=hand_frame_names, tabletop_edge="-X; counterclockwise tangent points -Y",
             action=["SONIC pre-FSQ latent (64)", "left finger command", "right finger command"],
             hand_mapping=OmegaConf.to_container(self.config.finger_primitive, resolve=True),
+            rollout_parity_fields=dict(reset_proprio_obs="Initial student history, oldest frame first",
+                reset_privileged_obs="Initial live scene vector in scene_fields order",
+                reset_policy_atm="Initial frozen decoder input in decoder_obs order",
+                student_action="64 pre-FSQ values followed by left and right finger outputs",
+                applied_joint_action="Clipped 43-D actuator input in joint_names order, before scale and offset"),
             decoder_history_length=int(config.actor_prop_history_length),
             decoder_obs=list(self.env.observation_manager._group_obs_term_names["policy_atm"]),
             decoder_obs_dimensions=[[int(n) for n in shape] for shape in
                                     self.env.observation_manager._group_obs_term_dim["policy_atm"]],
             pregrasp_pose=dict(root_wxyz=row[58:65], body_rad=dict(zip(task.body_names, row[:29])),
                                finger_travel=row[67:69]),
-            references=bank.provenance,
+            references=bank.provenance, reference_manifest_sha256=bank.manifest_sha256,
             bc_end_iteration=int(config.algo.config.ppo_bc_loss_schedule.end_iteration))
+        if task.front_stance:
+            spec["front_stance"] = dict(frame="laptop base", forward_axis="+X", root_x="negative",
+                max_lateral_error_m=FRONT_LATERAL_TOLERANCE_M, max_heading_error_deg=FRONT_HEADING_TOLERANCE_DEG)
+        if config.get("checkpoint") is not None:
+            parent = Path(config.checkpoint).resolve()
+            with parent.open("rb") as stream:
+                spec["parent_checkpoint_sha256"] = hashlib.file_digest(stream,"sha256").hexdigest()
+            spec["parent_checkpoint"] = str(parent)
+            spec["resume_optimizer_and_counters"] = bool(config.get("resume") and not config.get("warm_resume",False))
         (output / "laptop_io.json").write_text(json.dumps(spec, indent=2, allow_nan=False))
         self.laptop_contract = spec
