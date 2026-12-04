@@ -4,6 +4,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
+from itertools import groupby
 import json
 import multiprocessing
 import os
@@ -94,8 +95,12 @@ def generate(args, pool=None):
     guide_library = args.walk_guide is not None and args.walk_guide.suffix == ".json"
     args.out.mkdir(parents=True, exist_ok=True)
     pending = []
-    for seed in range(args.first_seed,args.first_seed+args.count):
-        for asset in scheduled_assets(args.assets,slot):
+    if args.reuse_walk_manifest:
+        work = reference.reuse_walk.selected_walks(args.reuse_walk_manifest.resolve(),args.assets,args.first_seed,args.count)
+    else:
+        work = ((seed,asset,None) for seed in range(args.first_seed,args.first_seed+args.count) for asset in args.assets)
+    for seed, cases in groupby(work,key=lambda case:case[0]):
+        for _, asset, reused in scheduled_assets(cases,slot):
             directory = args.out / f"{asset}_{seed:06d}"
             dst = directory / "reference.npz"
             rejected = directory / "rejected.json"
@@ -103,8 +108,13 @@ def generate(args, pool=None):
                 saved = json.loads((directory / "template.json").read_text())
                 if (saved["generator_sha256"] != version or
                         saved["version"] != reference.WALK_VERSIONS[args.walk_version] or
+                        saved.get("interaction_profile","legacy") != args.interaction_profile or
                         (saved["asset"],saved["seed"],saved["mode"]) != (asset, seed, args.mode)):
                     raise ValueError(f"{directory} is from a different template or scene")
+                actual_source = saved.get("reused_walk",{})
+                for key in ("sha256","manifest_sha256"):
+                    if actual_source.get(key) != (reused or {}).get(key):
+                        raise ValueError(f"{directory} used a different approved walk")
                 if dst.exists():
                     with np.load(dst) as complete:
                         if complete["dof"].shape[0] != len(complete["timestamps"]):
@@ -124,12 +134,15 @@ def generate(args, pool=None):
             opts = argparse.Namespace(kimodo=args.kimodo, out=partial, asset=asset, mode=args.mode,
                                       seed=seed, fps=float(model.fps), run=False,
                                       walk_version=args.walk_version, walk_guide=args.walk_guide,
+                                      interaction_profile=args.interaction_profile,reused_walk=reused,
                                       sampling_device=sampling_device,torch_version=str(torch.__version__))
             reference.prepare(opts)
             template_path = partial / "template.json"
             template = json.loads(template_path.read_text())
             segments = template.get("segments") or [dict(command=template["command"],directory=".",seed=seed)]
             for segment in segments:
+                if segment.get("source") == "qualified walk":
+                    continue
                 folder = partial / segment["directory"]
                 command = segment["command"]
                 prompt = command[command.index("kimodo.scripts.generate")+1]
@@ -170,7 +183,10 @@ if __name__ == "__main__":
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--mode",choices=("walk_close","close_only"),required=True)
     parser.add_argument("--walk-version", choices=reference.WALK_VERSIONS, default="v14")
+    parser.add_argument("--interaction-profile", choices=reference.INTERACTION_PROFILES, default="legacy")
     parser.add_argument("--walk-guide", type=Path, help="GRAIL guide NPZ or library JSON exported by walk_compare")
+    parser.add_argument("--reuse-walk-manifest",type=Path,
+                        help="Reuse the first --count qualified walks per asset at or after --first-seed")
     parser.add_argument("--assets",choices=tuple(reference.ASSETS),nargs="+",default=tuple(reference.ASSETS))
     parser.add_argument("--first-seed",type=int,required=True)
     parser.add_argument("--count",type=int,required=True,help="Number of candidates per asset")
@@ -185,8 +201,10 @@ if __name__ == "__main__":
     if args.mode == "close_only" and args.walk_version not in {"v14",*reference.FRONT_VERSIONS}:
         parser.error("close_only supports v14 and the front-facing versions")
     guided = args.mode == "walk_close" and args.walk_version in reference.GUIDED_WALKS
-    if guided != (args.walk_guide is not None):
-        parser.error("Provide --walk-guide for a guided walk")
+    if args.reuse_walk_manifest and (args.walk_version!="v20" or args.mode!="walk_close" or args.interaction_profile=="legacy"):
+        parser.error("Qualified walk reuse requires a v20 walk_close with an easy interaction profile")
+    if int(guided) != sum(p is not None for p in (args.walk_guide,args.reuse_walk_manifest)):
+        parser.error("Specify one walk guide or previously qualified walk manifest for a guided walk")
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / ".generation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

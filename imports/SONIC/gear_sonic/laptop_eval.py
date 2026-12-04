@@ -237,8 +237,9 @@ def evaluate(cfg, args, cases):
                     elif last.get("premature_opening", False):
                         reason = "premature_opening"
                     elif info["time_outs"][i]:
-                        missing = next((field for field in ("approached","grasped","released","second_press")
-                                        if not last[field]), "stable_close")
+                        stages = ("approached", "grasped", "finished_under_load") if task.single_stroke else (
+                            "approached", "grasped", "released", "second_press")
+                        missing = next((field for field in stages if not last[field]), "stable_close")
                         reason = "timeout_before_"+missing
                     else:
                         reason = "invalid_state"
@@ -261,22 +262,28 @@ def evaluate(cfg, args, cases):
                         rise_before_grasp_deg=rise, initial_aperture_preserved=aperture_preserved,
                         angle_held_at_end=bool(angle_held_at_end),
                         success=(reason == "closed"), final_deg=float(np.rad2deg(last["hinge_angle_rad"]))))
+                    if task.single_stroke:
+                        results[-1]["opened_after_withdrawal"] = bool(last["opened_after_withdrawal"]
+                                                                      and aperture_preserved)
                 if not active:
                     break
                 if (step+1)%100==0:
                     print(f"Independent rollout step {step+1}/{max_steps}, "
                           f"{len(active)}/{env.num_envs} episodes active",flush=True)
         summary = {}
+        phases = ("approached", "grasped", "released", "angle_held_at_end", "success")
+        phases += ("opened_after_withdrawal",) if task.single_stroke else ("second_press",)
         for asset in task.asset_ids:
             rows = [r for r in results if r["asset"] == asset]
-            counts = {k: sum(row[k] for row in rows) for k in
-                      ("approached","grasped","released","second_press","angle_held_at_end","success")}
+            counts = {k: sum(row[k] for row in rows) for k in phases}
             summary[asset] = dict(cases=len(rows), **counts,
                 rates={k: count/len(rows) for k,count in counts.items()},
                 failures=dict(Counter(r["reason"] for r in rows if not r["success"])))
         report = dict(seed=args.seed, checkpoint=str(args.checkpoint) if policy else None,
                       scene_check=args.check_scene, demonstrations_loaded=task.bank is not None,
-                      teacher_observation_present="teacher_features" in obs, by_asset=summary, episodes=results)
+                      teacher_observation_present="teacher_features" in obs,
+                      closing_sequence="single_stroke" if task.single_stroke else "return_press",
+                      by_asset=summary, episodes=results)
         if args.checkpoint:
             report["checkpoint_sha256"] = checkpoint_sha256
             report["action_selection"] = "sampled" if args.sample_actions else "mean"

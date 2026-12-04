@@ -49,6 +49,7 @@ def assess(path, args):
         if source != digest:
             return asset, digest, ["fixture/reference checksum mismatch"], {}
         stages = dict(zip(ref["stage_names"].tolist(), ref["stage_frames"].tolist()))
+        easy = "near_closed_hold" in stages
         pre, t = stages["pregrasp"], ref["timestamps"]
         dof = np.rad2deg(ref["dof"][pre:])
         names = list(ref["dof_names"])
@@ -58,6 +59,20 @@ def assess(path, args):
         arm_speed = np.abs(np.diff(dof[:,arm],axis=0)/np.diff(t[pre:])[:,None]).max()
         metrics = dict(arm_peak_deg_s=float(arm_speed), wrist_peak_deg=float(abs(dof[:,wrist]).max()),
                        elbow_min_deg=float(dof[:,names.index("right_elbow_joint")].min()))
+        if easy and template["mode"]=="walk_close":
+            audit_path = path.with_name("left_table_clearance.json")
+            if audit_path.is_file():
+                audit = json.loads(audit_path.read_text())
+                if (audit["reference_sha256"]!=digest or
+                        audit["contact_trace_sha256"]!=hashlib.sha256(trace_path.read_bytes()).hexdigest()):
+                    reasons.append("left palm clearance audit checksum mismatch")
+                else:
+                    for field in ("peak_table_force_n","max_left_palm_vertex_depth_m","sustained_overlap_s"):
+                        metrics[field] = audit[field]
+                    if audit["sustained_overlap_s"]>0.:
+                        reasons.append("left palm penetrates the table under sustained load")
+            elif getattr(args,"require_clearance_audit",False):
+                reasons.append("missing left palm clearance audit")
         planted_frame = int(template.get("walk_approach",{}).get("stop_frame",pre))
         metrics.update(planted_raise_metrics(ref,template))
         metrics["arm_peak_deg_s"] = max(metrics["arm_peak_deg_s"],metrics.get("planted_raise_peak_deg_s",0.))
@@ -92,7 +107,7 @@ def assess(path, args):
             metrics["rise_before_pinch_deg"] = float(before_pinch.max()-initial_angle)
             if "turned" in stages and "second_press" not in trace:
                 reasons.append("two-stage physics evidence missing")
-            if "second_press" in trace:
+            if "second_press" in trace and not easy:
                 release = np.flatnonzero(trace["released"])
                 press = np.flatnonzero(trace["second_press"])
                 metrics["detached_before_return"] = bool(len(release) and len(press) and release[0]<press[0])
@@ -130,7 +145,34 @@ def assess(path, args):
                     metrics["three_pad_contact_s"] = float(((loads[:,0]>.12)&(loads[:,1:]<-.12).all(1)).sum()*dt)
                     if not len(first) or trace["timestamps"][first[0]] >= t[opened[0]]:
                         reasons.append("no pinch before opening hand")
-                    if metrics["outer_support_after_open_s"]==0:
+                    if easy:
+                        closed = times>=t[stages["near_closed_hold"]]
+                        before_draw = closed & (times<=t[stages["withdraw"]])
+                        metrics["best_angle_at_grasp_hold_deg"] = float(np.min(np.abs(
+                            np.interp(times[before_draw],trace["timestamps"],angle))))
+                        late = times>=t[opened[0]]+.10
+                        load = np.linalg.norm(force[:,:3],axis=2).max(axis=1)
+                        metrics["peak_pad_force_after_air_open_n"] = float(load[late].max(initial=0.))
+                        metrics["withdraw_time_s"] = float(t[stages["withdraw"]])
+                        metrics["thumb_clear_time_s"] = float(t[stages["thumb_clear"]])
+                        metrics["all_pads_clear_time_s"] = float(t[stages["clear"]])
+                        for field, metric in (("released","measured_withdrawal_s"),
+                                              ("opened_after_withdrawal","measured_air_open_s")):
+                            if field in trace:
+                                event = np.flatnonzero(trace[field])
+                                metrics[metric] = float(trace["timestamps"][event[0]]) if len(event) else None
+                                if not len(event):
+                                    reasons.append(f"missing measured {field.replace('_', ' ')}")
+                        if "loaded_close_progress_rad" in trace:
+                            metrics["measured_loaded_close_progress_deg"] = float(np.rad2deg(
+                                trace["loaded_close_progress_rad"].max()))
+                        if metrics["best_angle_at_grasp_hold_deg"]>10.:
+                            reasons.append("downstroke did not reach ten degrees before withdrawal")
+                        if metrics["peak_pad_force_after_air_open_n"]>.12:
+                            reasons.append("late lid contact after opening in air")
+                        if not (stages["withdraw"] < stages["clear"] <= opened[0]):
+                            reasons.append("hand opened before withdrawal")
+                    elif metrics["outer_support_after_open_s"]==0:
                         reasons.append("no outer fingertip support after opening hand")
             edges = np.diff(np.r_[0, observed_pinch, 0].astype(int))
             runs = np.flatnonzero(edges == -1)-np.flatnonzero(edges == 1)
@@ -200,9 +242,12 @@ def scene_parameters(template):
 
 def qualify(args):
     selected = {key: [] for key in args.assets}
+    selected_scenes = set()
     failures = Counter()
     records = []
-    for path in sorted(args.directory.glob("*/reference.npz")):
+    paths = sorted(args.directory.glob("*/reference.npz"))
+    paths.extend(sorted((args.directory/"refills").glob("*/*/reference.npz")))
+    for path in paths:
         if path.parent.name.startswith("."):
             continue
         key, digest, reasons, metrics = assess(path,args)
@@ -215,10 +260,19 @@ def qualify(args):
             entry["fixture_sha256"] = evidence.get("fixture_sha256")
             entry["contact_trace_sha256"] = hashlib.sha256(path.with_name("contact_fixture.npz").read_bytes()).hexdigest()
         template = json.loads(path.with_name("template.json").read_text())
+        if "contact_repair" in template:
+            original = args.directory/path.parent.name/"reference.npz"
+            expected = template["contact_repair"]["source_reference_sha256"]
+            if not original.exists() or hashlib.sha256(original.read_bytes()).hexdigest()!=expected:
+                reasons.append("withdrawal revision source checksum mismatch")
+            entry["replaces_reference_sha256"] = expected
+            entry["contact_revision"] = template["contact_repair"]["version"]
         records.append(dict(**entry,scene=scene_parameters(template),reasons=reasons,metrics=metrics))
         failures.update(reasons)
-        if not reasons and len(selected[key])<args.count:
+        scene = (key,template["seed"])
+        if not reasons and scene not in selected_scenes and len(selected[key])<args.count:
             selected[key].append(entry)
+            selected_scenes.add(scene)
     counts = {k:len(items) for k,items in selected.items()}
     generation_rejections = []
     for path in sorted(args.directory.glob("*/rejected.json")):
@@ -251,6 +305,8 @@ if __name__ == "__main__":
     parser.add_argument("--assets",nargs="+",default=["00006","00014","00015"])
     parser.add_argument("--count",type=int,default=100)
     parser.add_argument("--report-only",action="store_true",help="Report batch quality without publishing selected.json")
+    parser.add_argument("--require-clearance-audit",action="store_true",
+                        help="Require hash-matched measured left-palm/table checks in easy walking references")
     parser.add_argument("--human-sha256",help="Require the identified human demonstration and binary commands")
     parser.add_argument("--max-arm-speed",type=float,default=180.,help="degrees/s during manipulation")
     parser.add_argument("--max-wrist-angle",type=float,default=75.,help="degrees on any wrist axis")

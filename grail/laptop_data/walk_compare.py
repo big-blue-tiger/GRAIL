@@ -203,15 +203,20 @@ def compare(args):
             metrics = gait_metrics(trajectory_qpos(motion)[:stop+1], float(motion["fps"]), robot)
         match = min(baseline, key=lambda row: (row["distance_m"]-metrics["distance_m"])**2
                     + ((row["turn_deg"]-metrics["turn_deg"])/90.)**2)
+        if meta.get("reused_walk"):
+            source = meta["grail_walk_guide"]["motion"]
+            match = next(row for row in baseline if row["clip"] == source)
         result = dict(trial=str(trial), version=meta["version"], **metrics, matched_grail=match)
         if args.export_guide:
             save_walk_guide(args.dataset, match["clip"], args.export_guide)
         if args.frames_10hz:
             result["review_sheets_10hz"] = walk_frames_10hz(trial, metrics["duration_s"])
         if args.video:
-            video = trial/"contact_fixture_views.mp4"
-            if not video.is_file():
-                video = trial/"reference_views.mp4"
+            videos = [trial/(stem+suffix) for stem in ("contact_fixture","reference")
+                      for suffix in ("_views.mp4","_cpu_15hz_views.mp4")]
+            video = next((p for p in videos if p.is_file()),None)
+            if video is None:
+                raise ValueError(f"Render a three-view clip before comparing {trial}")
             destination = trial/"walk_comparison.mp4"
             compare_video(video, metrics["duration_s"]+.33, args.dataset/"vis"/f'{match["clip"]}.mp4',
                           match["duration_s"]+.33, destination)

@@ -244,13 +244,25 @@ def render(reference, usd_dir, walk_preview=False, cpu=False, render_hz=None):
                 images = [np.asarray(rgb.get_data())[:, :, :3].copy() for rgb in annotators]
             if physical:
                 phase = "approach"
-                for key, label in (("grasped","after first grip"),("pinch","pinch"),
-                                   ("released","withdraw / return"),("second_press","after pair load"),
-                                   ("success","closed hold")):
-                    if key in ref and ref[key][i]:
-                        phase = label
-                if phase == "after pair load" and "pair_press" in ref and ref["pair_press"][i]:
-                    phase = "two-finger load"
+                if "opened_after_withdrawal" in ref and "close_load" in ref:
+                    if ref["grasped"][i]:
+                        phase = "grasped"
+                    if ref["pinch"][i]:
+                        phase = "pinching rim"
+                    if ref["close_load"][i] and angle<=10.:
+                        phase = "near closed"
+                    if ref["released"][i]:
+                        phase = "withdrawn"
+                    if ref["opened_after_withdrawal"][i]:
+                        phase = "open in air"
+                else:
+                    for key, label in (("grasped","after first grip"),("pinch","pinch"),
+                                       ("released","withdraw / return"),("second_press","after pair load"),
+                                       ("success","closed hold")):
+                        if key in ref and ref[key][i]:
+                            phase = label
+                    if phase == "after pair load" and "pair_press" in ref and ref["pair_press"][i]:
+                        phase = "two-finger load"
             else:
                 phase = ref["stage_names"][np.searchsorted(ref["stage_frames"], i, side="right")-1]
             for img, view in zip(images, views):

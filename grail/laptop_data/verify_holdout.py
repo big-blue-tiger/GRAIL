@@ -130,6 +130,14 @@ def verify_closure(trace, path):
     initial = trace["initial_angle_rad"]
     valid = trace["standing"] & trace["supported"] & ~trace["used_left"] & trace["front_aligned"]
     previous_best = np.minimum.accumulate(np.r_[initial, q[:-1]])
+    if "loaded_close_progress_rad" in trace:
+        gain = np.clip(previous_best - q, 0., .15) * (valid & trace["close_load"])
+        progress = np.cumsum(gain)
+        if not np.allclose(progress, trace["loaded_close_progress_rad"], atol=1.e-6, rtol=1.e-5):
+            raise ValueError(f"Loaded closing progress differs from the measured hinge in {path}")
+        finished = np.maximum.accumulate((q <= np.deg2rad(12.)) & (gain > 0.))
+        ready = valid & (q <= np.deg2rad(10.)) & (q >= -.035) & finished & (progress >= np.deg2rad(20.))
+        return verify_hold(trace, path, finished, ready, np.ones(len(q), dtype=bool))
     paired = valid & trace["second_press"] & trace["pair_press"]
     gain = np.clip(previous_best - q, 0., .15) * paired
     progress = np.cumsum(gain)
@@ -138,12 +146,16 @@ def verify_closure(trace, path):
 
     angle_ok = (q <= np.deg2rad(10.)) & (q >= -.035)
     finished = np.maximum.accumulate((q <= np.deg2rad(10.)) & (gain > 0.))
-    if not np.array_equal(finished, trace["finished_under_load"]):
-        raise ValueError(f"The lid did not reach the target under verified load in {path}")
     ready = valid & angle_ok & finished & (progress >= np.deg2rad(2.))
     touch = trace["lid_hand_peak_force_n"][:, 0] > .12
+    return verify_hold(trace, path, finished, ready, touch)
+
+
+def verify_hold(trace, path, finished, ready, touch):
+    if not np.array_equal(finished, trace["finished_under_load"]):
+        raise ValueError(f"The lid did not reach the target under verified load in {path}")
     count = 0
-    held = np.zeros(len(q), dtype=np.int64)
+    held = np.zeros(len(ready), dtype=np.int64)
     for i, (can_hold, loaded) in enumerate(zip(ready, touch)):
         count = count + 1 if can_hold and (loaded or count > 0) else 0
         held[i] = count
@@ -208,6 +220,7 @@ def verify_holdout(directory, checkpoint):
     seed = int(report["seed"])
     cases = evaluation_cases(CASES_PER_ASSET, seed)
     source = verify_training_bundle(checkpoint, seed, cases)
+    single_stroke = report.get("closing_sequence") == "single_stroke"
     expected = {(asset, case) for asset in ASSETS for case in range(CASES_PER_ASSET)}
     seen = set()
     traces = {}
@@ -223,6 +236,8 @@ def verify_holdout(directory, checkpoint):
         path = directory / filename
         metrics = inspect_episode(path, episode, plot=False)
         with np.load(path, allow_pickle=False) as trace:
+            if single_stroke != ("loaded_close_progress_rad" in trace):
+                raise ValueError(f"Reported closing sequence does not match the evidence in {path}")
             verify_sector_case(trace, cases[case], seed, path)
             verify_scene_flags(trace, path)
             physical_success = verify_closure(trace, path)
@@ -234,10 +249,11 @@ def verify_holdout(directory, checkpoint):
                 approached=bool(trace["approached"].any()),
                 grasped=bool(len(acquired) and initially_open),
                 released=bool(trace["released"].any() and initially_open),
-                second_press=bool(trace["second_press"].any() and initially_open),
                 angle_held_at_end=metrics["angle_held_at_end"],
                 success=bool(physical_success and initially_open),
             )
+            last_phase = "opened_after_withdrawal" if single_stroke else "second_press"
+            counters[last_phase] = bool(trace[last_phase].any() and initially_open)
         if any(episode[key] != value for key, value in counters.items()):
             raise ValueError(f"Reported phase counts do not match the raw episode in {path}")
         totals[asset].update(counters)

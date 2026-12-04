@@ -50,6 +50,7 @@ def audit(args):
         env.reset()
         scene = env.scene
         laptop, robot = scene["laptop"], scene["robot"]
+        table = scene["table"]
 
         # Leave the scene's table and laptop at their normal randomized reset.
         robot_pose = robot.data.root_state_w[:, :7].clone()
@@ -57,11 +58,13 @@ def audit(args):
         robot.write_root_pose_to_sim(robot_pose)
         initial = laptop.data.joint_pos[:, 0].clone()
         expected = torch.deg2rad(initial.new_tensor(60 + 30 * values[:, 3]))
+        table_z = scene.env_origins[:, 2] + initial.new_tensor(.7 + .1 * values[:, 2]) - .02
         if not torch.allclose(initial, expected, rtol=0., atol=1e-5):
             raise RuntimeError("Isaac reset did not apply the requested test angles")
 
         angles = []
         max_hand_force = torch.zeros_like(initial)
+        max_table_error = (table.data.root_pos_w[:, 2] - table_z).abs()
         for _ in range(round(args.seconds / env.step_dt)):
             for _ in range(env.cfg.decimation):
                 scene.write_data_to_sim()
@@ -69,26 +72,32 @@ def audit(args):
                 scene.update(env.physics_dt)
                 force = scene["lid_contacts"].data.force_matrix_w.norm(dim=-1).flatten(1).amax(1)
                 torch.maximum(max_hand_force, force, out=max_hand_force)
+                table_error = (table.data.root_pos_w[:, 2] - table_z).abs()
+                torch.maximum(max_table_error, table_error, out=max_table_error)
             angles.append(laptop.data.joint_pos[:, 0].clone())
 
         angles_rad = torch.stack(angles).cpu().numpy()
         initial_rad = initial.cpu().numpy()
         drift = np.abs(np.rad2deg(angles_rad - initial_rad)).max(0)
         hand_force = max_hand_force.cpu().numpy()
+        height_error = max_table_error.cpu().numpy()
         rows = [
             dict(asset=assets[i % len(assets)], case=i // len(assets),
                  initial_deg=float(np.rad2deg(initial_rad[i])), max_drift_deg=float(drift[i]),
-                 max_hand_force_n=float(hand_force[i]))
+                 max_hand_force_n=float(hand_force[i]), max_table_height_error_m=float(height_error[i]))
             for i in range(len(values))
         ]
         solver = manager.get("laptop_solver_iterations")
-        passed = bool(np.isfinite(drift).all() and (drift < 3.).all() and (hand_force <= .12).all())
+        passed = bool(np.isfinite(drift).all() and (drift < 3.).all() and (hand_force <= .12).all()
+                      and (height_error <= .0005).all())
         report = dict(device=args.device, solver_iterations=list(solver) if solver is not None else None,
                       control_dt=env.step_dt, duration_s=len(angles) * env.step_dt,
                       max_drift_deg=float(drift.max()), max_hand_force_n=float(hand_force.max()),
+                      max_table_height_error_m=float(height_error.max()),
                       cases=len(values), passed=passed)
         np.savez_compressed(args.out / "drift.npz", angles_rad=angles_rad, cases=values,
-                            initial_rad=initial_rad, max_hand_force_n=hand_force, control_dt=env.step_dt)
+                            initial_rad=initial_rad, max_hand_force_n=hand_force,
+                            max_table_height_error_m=height_error, control_dt=env.step_dt)
         (args.out / "drift.json").write_text(json.dumps({**report, "trials": rows}, indent=2, allow_nan=False))
         print(json.dumps(report, allow_nan=False), flush=True)
         return passed

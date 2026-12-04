@@ -12,6 +12,26 @@ from scipy.signal import find_peaks
 from scipy.spatial.transform import Rotation
 
 
+def walking_steps(ankles, vertical_force, time):
+    """Measure relocations between actual takeoff and touchdown during the approach."""
+    loaded = vertical_force > 5.
+    lengths, short_steps = [], 0
+    for side in range(2):
+        stance = np.flatnonzero(loaded[:, side])
+        gaps = np.flatnonzero(np.diff(stance) > 1)
+        before, after = stance[gaps], stance[gaps + 1]
+        duration = time[after] - time[before + 1]
+        distance = np.linalg.norm(ankles[after, side, :2] - ankles[before, side, :2], axis=1)
+        moved = (duration >= .08) & (distance >= .03)
+        lengths.append(distance[moved])
+        short_steps += np.count_nonzero(moved & (duration < .20) & (distance < .10))
+    left, right = lengths
+    total = len(left) + len(right)
+    return dict(walk_steps=total, walk_short_step_fraction=float(short_steps / total) if total else None,
+                walk_lr_mean_step_difference_m=float(abs(left.mean() - right.mean()))
+                if len(left) and len(right) else None)
+
+
 def verify_transfer_contacts(trace, normals, distance, tip_substeps, hand_peak):
     """Recompute physical release and return from recorded substep loads."""
     q = trace["hinge_angle_rad"]
@@ -25,18 +45,35 @@ def verify_transfer_contacts(trace, normals, distance, tip_substeps, hand_peak):
     pair = outer.any(1).all(1) & thumb_free.all(1)
     simultaneous = (outer.all(2) & thumb_free).any(1)
 
-    partial = (q > np.deg2rad(3.)) & (q < trace["initial_angle_rad"]-np.deg2rad(15.))
-    if "press_setup_error_m" in trace:
-        partial &= q <= np.deg2rad(30.)
-    detached = trace["grasped"] & partial & (hand_peak[:, 0] <= .12) & (distance.min(1) > .055)
+    single_stroke = "loaded_close_progress_rad" in trace
+    if single_stroke:
+        withdrawal_zone = (q >= -.035) & (q <= np.deg2rad(12.))
+    else:
+        withdrawal_zone = (q > np.deg2rad(3.)) & (q < trace["initial_angle_rad"]-np.deg2rad(15.))
+        if "press_setup_error_m" in trace:
+            withdrawal_zone &= q <= np.deg2rad(30.)
+    detached = trace["grasped"] & withdrawal_zone & (hand_peak[:, 0] <= .12) & (distance.min(1) > .055)
     frame = np.arange(1, len(q)+1)
     clear_steps = frame-np.maximum.accumulate(np.where(detached, 0, frame))
-    released = np.maximum.accumulate(clear_steps >= np.ceil(.12*float(trace["fps"])))
+    clear = clear_steps >= np.ceil(.12*float(trace["fps"]))
+    released = np.maximum.accumulate(clear)
     turned = (trace["palm_turn_cos"] < .5) & (trace["palm_up"] > .15)
-    second_press = np.maximum.accumulate(released & partial & pair & turned)
+    second_press = np.maximum.accumulate(released & withdrawal_zone & pair & turned & ~np.bool_(single_stroke))
     used_left = np.maximum.accumulate(hand_peak[:, 1] > .12)
-    for field, expected in dict(pair_press=pair, simultaneous_pair=simultaneous, clear_steps=clear_steps,
-                                released=released, second_press=second_press, used_left=used_left).items():
+    measured = dict(pair_press=pair, simultaneous_pair=simultaneous, clear_steps=clear_steps,
+                    released=released, second_press=second_press, used_left=used_left)
+    if single_stroke:
+        guided = (outer.any(1) & (distance[:, 1:] < .07)).any(1)
+        closing = trace["finger_command"][:, 1] >= .5
+        open_in_air = detached & ~closing
+        transition = open_in_air & np.r_[False, closing[:-1]]
+        frame = np.arange(1, len(q) + 1)
+        opening_started = np.maximum.accumulate(np.where(transition, frame, 0))
+        interruption = np.maximum.accumulate(np.where(open_in_air, 0, frame))
+        opened = np.maximum.accumulate(clear & (opening_started > interruption))
+        measured.update(close_load=~released & (trace["pinch"] | (trace["grasped"] & guided)),
+                        opened_after_withdrawal=opened)
+    for field, expected in measured.items():
         if not np.array_equal(expected, trace[field]):
             frame = int(np.flatnonzero(expected != trace[field])[0])
             raise ValueError(f"Lid force history disagrees with {field} at control frame {frame}")
@@ -162,6 +199,9 @@ def inspect_episode(path, episode, plot):
             pad_error = trace["press_setup_error_m"] * 1000
             metrics.update(best_pad_setup_after_release_mm=float(pad_error[released].min()) if released.any() else None,
                            best_pad_setup_with_ready_palm_mm=float(pad_error[palm_ready].min()) if palm_ready.any() else None)
+        if "loaded_close_progress_rad" in trace:
+            metrics.update(loaded_advance_deg=float(np.rad2deg(trace["loaded_close_progress_rad"][-1])),
+                           air_open_s=first(trace["opened_after_withdrawal"]))
         if "open_setup_error_m" in trace:
             intact = ~acquired & (np.minimum.accumulate(angle)>=initial_deg-3.)
             error_mm = 1000*trace["open_setup_error_m"]
@@ -188,6 +228,8 @@ def inspect_episode(path, episode, plot):
             metrics.update(peak_loaded_ankle_speed_m_s=float(slip.max()),
                            left_loaded_ankle_travel_m=float(travel[0]),
                            right_loaded_ankle_travel_m=float(travel[1]))
+            metrics.update(walking_steps(trace["ankle_xyz"][:walk_end], trace["foot_force_w"][:walk_end, :, 2],
+                                         t[:walk_end]))
         if plot:
             fig,axs = plt.subplots(4,1,sharex=True,layout="constrained",figsize=(9,8))
             axs[0].plot(t,angle,color="black",label="Measured hinge")

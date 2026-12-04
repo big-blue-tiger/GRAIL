@@ -21,6 +21,7 @@ from scipy.optimize import least_squares, LinearConstraint, minimize
 from scipy.spatial.transform import Rotation, Slerp
 
 from grail.walk_data_tool.export_kimodo_end_frame import load_kinematics
+from grail.laptop_data import reuse_walk
 
 
 class ReferenceQualityError(ValueError):
@@ -151,6 +152,79 @@ PROMPT = ("The robot stands at the table, spreads its right thumb, index and mid
           "fingers return together, settle both fingertips before pushing, and press the lid fully shut with the "
           "backs of the fingers, then lift off.")
 
+EASY_PROMPT = ("Stand centered and balanced with both feet planted and the left hand relaxed. "
+               "Reach forward with the open right hand, wrap the thumb inside the screen rim "
+               "and close the index and middle fingers on the cover outside. "
+               "Keeping the same grip, lower the screen in one smooth stroke, following its "
+               "arc with the wrist and elbow. Pause with the lid nearly shut. Draw the thumb "
+               "out toward the body as the outside fingers finish lowering the rim, "
+               "pull the hand clear and only then spread the fingers in the air.")
+INTERACTION_PROFILES = ("legacy", "easy_v1", "easy_v2", "easy_v3")
+EASY_PHASES = ("approach", "pinch", "downstroke", "near_closed_hold", "withdrawal", "air_open")
+EASY_HUMAN = dict(filename="34e9869543125c04a445770e4efc3c13.mp4",
+    sha256="f9e76df57d625713368a31d8b514d502c6e4ff489706228f76cc4105dcb49935",
+    fps=30.,frame_count=198,
+    stage_times_s=dict(pregrasp=0.,preshape=1.13,align=1.60,engage=1.73,pinch=2.,
+        settle=2.17,rotate=2.80,low=3.27,near_closed_hold=3.80,withdraw=4.73,
+        thumb_clear=5.03,closed=5.13,clear=5.33,air_open=5.47,leave=6.40))
+EASY_HUMAN_ALT = dict(filename="a86941c45ce5003309bc009cc71c014a.mp4",
+    sha256="df1f03f3bc921293898ff6f134c77fbb8ab7693798730ba64c4041703ce3a64e",
+    fps=30.,frame_count=183,
+    stage_times_s=dict(pregrasp=0.,preshape=1.67,align=2.27,engage=2.53,pinch=2.87,
+        settle=3.,rotate=3.43,low=3.67,near_closed_hold=3.93,withdraw=4.60,
+        thumb_clear=4.80,closed=4.93,clear=5.,air_open=5.13,leave=5.93))
+
+
+def easy_stages(theta, travel, interaction):
+    # All offsets are in the rotating lid frame. Negative x goes toward the
+    # operator. Once the thumb slides beyond the edge, the farther-inboard
+    # middle pad can finish the stroke without returning the hand.
+    near = np.deg2rad(8.)
+    straight = [0.,0.,0.]
+    rows = [
+        ("pregrasp",theta,[-.060,-.035,.040],0.,0),
+        ("preshape",theta,[-.048,-.010,.014],0.,0),
+        ("align",theta,[-.008,0.,.002],0.,0),
+        ("engage",theta,straight,0.,0),
+        ("pinch",theta,straight,travel,1),
+        ("settle",theta,straight,travel,1),
+        ("rotate",theta*.59,straight,travel,1),
+        ("low",np.deg2rad(21.),straight,travel,1),
+        ("near_closed_hold",near,straight,travel,1),
+        ("withdraw",near,straight,travel,1),
+        ("thumb_clear",np.deg2rad(3.),[-.026,-.003,0.],travel,1),
+        ("closed",0.,[-.039,-.005,0.],travel,1),
+        ("clear",0.,[-.066,-.010,.012],travel,0),
+        ("air_open",0.,[-.091,-.015,.030],travel,0),
+        ("spread",0.,[-.127,-.029,.071],0.,0),
+        ("leave",0.,[-.134,-.034,.080],0.,0),
+    ]
+    times = dict(EASY_HUMAN["stage_times_s"],thumb_clear=5.04,closed=5.23,clear=5.42,air_open=5.57,spread=6.12)
+    if interaction in ("easy_v2","easy_v3"):
+        times.update(rotate=2.65, low=2.98, near_closed_hold=3.40, withdraw=4.10,
+                     thumb_clear=4.40, closed=4.60, clear=4.80, air_open=4.97, spread=5.50, leave=5.80)
+    if interaction == "easy_v3":
+        # A shorter, slightly outboard air retreat accommodates a flexed
+        # elbow while keeping every digit clear of the rim when it opens.
+        rows[-2] = ("spread",0.,[-.106,-.041,.081],0.,0)
+        rows[-1] = ("leave",0.,[-.111,-.049,.095],0.,0)
+        times.update(rotate=2.70, low=3.07, near_closed_hold=3.53, withdraw=4.18,
+                     thumb_clear=4.48, closed=4.68, clear=4.88, air_open=5.05, spread=5.58, leave=5.88)
+    return [(s,times[s],a,p,c,h) for s,a,p,c,h in rows], times
+
+
+def easy_hand_goal(asset, free_pitch=0.):
+    orient, pad, normal, pair = hand_goal(asset,0.,first_grasp=1.)
+    return Rotation.from_euler("y",free_pitch,degrees=True).as_matrix()@orient, pad, normal, pair
+
+
+def free_wrist_pitch(stage, interaction):
+    if interaction == "easy_v3":
+        return {"air_open":8., "spread":20., "leave":24.}.get(stage,0.)
+    if interaction == "easy_v2":
+        return {"air_open":7., "spread":16., "leave":18.}.get(stage,0.)
+    return 0.
+
 
 PRESS_PROFILES = {
     # First touch and moving press roll (degrees); extra shared inset (m).
@@ -222,17 +296,22 @@ def hand_goal(asset, phase, roll_degrees=0., load=0., first_grasp=0., press_yaw_
     return twist@rot,(1.-phase)*pinch+phase*PRESS,rot[2],(1.-phase)*pair+phase*PRESS
 
 
-def operating_stance(robot, asset, hinge, grip, stages, profile, vary, front=False):
+def operating_stance(robot, asset, hinge, grip, stages, profile, vary, front=False, interaction="legacy"):
     targets = []
     checked = {"preshape", "pinch", "rotate", "low", "above", "outside", "closed"}
     if front:
         checked.update(("withdraw","turn","turned"))
+    if interaction != "legacy":
+        checked.update(("near_closed_hold","air_open","leave"))
     for name, _, angle, offset, _, _ in stages:
         if name not in checked:
             continue
-        orient, pad, _, _ = hand_goal(asset,RELEASE_PHASE.get(name,0.),press_roll(name,profile),
-                                      PRESS_LOAD.get(name,0.),float(name in FIRST_GRASP_STAGES),
-                                      FRONT_PRESS_YAW_ADJUST_DEG if front else 0.)
+        if interaction != "legacy":
+            orient, pad, _, _ = easy_hand_goal(asset,free_wrist_pitch(name,interaction))
+        else:
+            orient, pad, _, _ = hand_goal(asset,RELEASE_PHASE.get(name,0.),press_roll(name,profile),
+                                          PRESS_LOAD.get(name,0.),float(name in FIRST_GRASP_STAGES),
+                                          FRONT_PRESS_YAW_ADJUST_DEG if front else 0.)
         lid = Rotation.from_euler("y",angle)
         targets.append((hinge+lid.apply(grip+offset), lid.as_matrix()@orient, pad))
     candidates = [(-.49,-.31,35),(-.52,-.31,40),(-.47,-.36,45),(-.46,-.31,20),
@@ -277,7 +356,7 @@ def distal_point(point, at_contact, travel, thumb):
 class G1:
     """Read the official G1 kinematic chains and joint limits from Kimodo MJCF."""
 
-    def __init__(self, repo):
+    def __init__(self, repo, interaction="legacy"):
         xml = ET.parse(repo / "kimodo/assets/skeletons/g1skel34/xml/g1.xml")
         classes = {node.get("class"): node.find("joint") for node in
                    xml.findall(".//default[@class]") if node.find("joint") is not None}
@@ -311,6 +390,8 @@ class G1:
         self.upper_limits = np.array(self.bounds)[self.upper].T
         self.upper_limits[:,3:] = np.deg2rad([[5.,-65.,-55.,-55.,-25.,-15.,-8.],
                                               [115.,65.,55.,55.,25.,15.,25.]])
+        if interaction == "easy_v3":
+            self.upper_limits[0,3] = np.deg2rad(20.)
 
     def fk(self, q, link):
         pos = q[:3].copy()
@@ -542,6 +623,8 @@ def template(args, g1):
     walk = args.mode == "walk_close"
     walk_version = getattr(args, "walk_version", "v14")
     front = walk_version in FRONT_VERSIONS
+    interaction = getattr(args,"interaction_profile","legacy")
+    easy = interaction != "legacy"
     press_yaw_adjust = FRONT_PRESS_YAW_ADJUST_DEG if front else 0.
     base = np.r_[rng.uniform(-.05, .05, 2), rng.uniform(.70, .80)] if walk else np.array([0., 0., .75])
     theta = np.deg2rad(rng.uniform(60, 90) if walk else 75.)
@@ -596,11 +679,25 @@ def template(args, g1):
     # contact patch. Undo the first-stage inset after pulling out the thumb.
     stages = [(s,robot_times[s],angle,(np.array(offset)-inset*int(s not in FIRST_GRASP_STAGES)).tolist(),opening,contact)
               for s,angle,offset,opening,contact in poses_by_stage]
+    if easy:
+        stages,robot_times = easy_stages(theta,travel,interaction)
     frames, poses, labels, angles, offsets, fingers, contacts = [], [], [], [], [], [], []
-    stance, final_yaw, stance_error = operating_stance(g1,args.asset,hinge,grip,stages,profile,walk,front)
+    reused = getattr(args,"reused_walk",None)
+    if reused:
+        old = reuse_walk.check_scene(reused,args.asset,args.seed,base,theta,args.fps)
+        stance = np.asarray(old["stance_xy"])
+        final_yaw = old["stance_yaw"]
+        stance_error = [0.,0.]
+    else:
+        stance, final_yaw, stance_error = operating_stance(g1,args.asset,hinge,grip,stages,profile,walk,front,interaction)
     start = stance.copy()
     yaw = final_yaw
-    if walk:
+    if reused:
+        start, yaw = np.asarray(old["start_xy"]), old["start_yaw"]
+        walk_sec = old["walk_approach"]["pregrasp_frame"]/args.fps
+        walk_guide = old["grail_walk_guide"]
+        nominal_pace = old["walk_approach"]["nominal_pace_m_s"]
+    elif walk:
         distance = np.sqrt(rng.uniform(1., 4.))
         direction = np.deg2rad(rng.uniform(-75, 75))
         start -= distance * np.array([np.cos(direction), np.sin(direction)])
@@ -616,11 +713,18 @@ def template(args, g1):
     q = g1.standing(stance, final_yaw)
     for name, sec, angle, offset, finger, contact in stages:
         lid = Rotation.from_euler("y", angle).as_matrix()
-        orient, pad, _, _ = hand_goal(args.asset,RELEASE_PHASE.get(name,0.),press_roll(name,profile),
-                                      PRESS_LOAD.get(name,0.),float(name in FIRST_GRASP_STAGES),press_yaw_adjust)
+        if easy:
+            orient, pad, _, _ = easy_hand_goal(args.asset,free_wrist_pitch(name,interaction))
+        else:
+            orient, pad, _, _ = hand_goal(args.asset,RELEASE_PHASE.get(name,0.),press_roll(name,profile),
+                                          PRESS_LOAD.get(name,0.),float(name in FIRST_GRASP_STAGES),press_yaw_adjust)
         target = lid@orient
         for _ in range(4):
             q = g1.reach(q.copy(),hinge+lid@(grip+offset),target,pad)
+        if reused:
+            p,r = g1.fk(q,"right_wrist_yaw_link")
+            stance_error = np.maximum(stance_error,[np.linalg.norm(p+r@pad-hinge-lid@(grip+offset)),
+                Rotation.from_matrix(target.T@r).magnitude()]).tolist()
         frames.append(round((sec + walk_sec) * args.fps))
         poses.append(q.copy())
         labels.append(name)
@@ -643,6 +747,8 @@ def template(args, g1):
         contacts.insert(0, 0)
         offsets.insert(0, offsets[0])
     commands = [int(s in ("engage","pinch","settle","rotate","low")) for s in labels]
+    if easy:
+        commands = [int(labels.index("engage")<=i<labels.index("air_open")) for i in range(len(labels))]
     meta = dict(version=WALK_VERSIONS[walk_version], asset=args.asset, mode=args.mode, seed=args.seed,
         frames=frames, stages=labels, angles=angles, offsets=offsets,
         fingers=fingers, finger_commands=commands, contacts=contacts, hinge=hinge.tolist(), grip=grip.tolist(),
@@ -662,17 +768,26 @@ def template(args, g1):
         base=base.tolist(), start_xy=start.tolist(), start_yaw=yaw, fps=args.fps,
         stance_xy=stance.tolist(), stance_offset_xy=(stance-hinge[:2]).tolist(),
         stance_yaw=final_yaw, stance_error_m_rad=stance_error, stance_alignment="front" if front else "oblique")
+    if easy:
+        del meta["second_press"], meta["free_motion"], meta["residual_angle_rad"]
+        meta.update(interaction_profile=interaction,human_reference=EASY_HUMAN,
+            human_reference_alternates=[EASY_HUMAN_ALT],interaction_phase_names=EASY_PHASES,
+            interaction_phase_starts=["pregrasp","pinch","settle","near_closed_hold","withdraw","air_open"],
+            near_closed_hold_rad=np.deg2rad(8.), goal_angle_rad=0.)
     if walk:
         meta["overlap_frames"] = max(3,round(.25*args.fps))
-        meta["walk_approach"] = walk_plan(g1,meta,poses[labels.index("pregrasp")])
+        meta["walk_approach"] = old["walk_approach"] if reused else walk_plan(g1,meta,poses[labels.index("pregrasp")])
         meta["walk_approach"]["nominal_pace_m_s"] = nominal_pace
         if walk_version in GUIDED_WALKS:
             meta["grail_walk_guide"] = walk_guide
+        if reused:
+            meta["reused_walk"] = reused
+            meta["walk_grounding"] = old.get("walk_grounding",{})
     return np.array(poses),meta
 
 
 def prepare(args):
-    g1 = G1(args.kimodo)
+    g1 = G1(args.kimodo,getattr(args,"interaction_profile","legacy"))
     q, meta = template(args, g1)
     skeleton, converter, axis_angle, _ = load_kinematics(args.kimodo)
     from kimodo.constraints import load_constraints_lst
@@ -711,19 +826,27 @@ def prepare(args):
             seed=seed, expected_frames=count, fps=args.fps))
 
     indices = np.array(meta["frames"])
+    prompt = EASY_PROMPT if meta.get("interaction_profile") else PROMPT
+    if meta.get("interaction_profile") in ("easy_v2","easy_v3"):
+        prompt += " Keep a brisk, even stroke, pause briefly and relax the wrist as the fingers spread away from the rim."
+    if meta.get("interaction_profile") == "easy_v3":
+        prompt += " Keep a soft bend in the right elbow as the hand withdraws slightly out to the right."
     if args.mode == "walk_close":
         pre = meta["stages"].index("pregrasp")
         operate_start = indices[pre]
-        full,full_at,hands,hands_at = walk_arm_constraints(g1,meta,q[0],q[pre])
-        meta["walk_approach"]["right_hand_frames"] = hands_at
-        paced_versions = {WALK_VERSIONS[v] for v in {"v16",*GUIDED_WALKS}}
-        walk_prompt = PACE_WALK_PROMPT if meta["version"] in paced_versions else WALK_PROMPT
-        segment("walk", "segments/walk",full,full_at,meta["start_xy"],meta["start_yaw"],
-                walk_prompt,args.seed,right_hand=(hands,hands_at))
+        if "reused_walk" in meta:
+            reuse_walk.write_segment(args.out,meta,g1,q[pre])
+        else:
+            full,full_at,hands,hands_at = walk_arm_constraints(g1,meta,q[0],q[pre])
+            meta["walk_approach"]["right_hand_frames"] = hands_at
+            paced_versions = {WALK_VERSIONS[v] for v in {"v16",*GUIDED_WALKS}}
+            walk_prompt = PACE_WALK_PROMPT if meta["version"] in paced_versions else WALK_PROMPT
+            segment("walk", "segments/walk",full,full_at,meta["start_xy"],meta["start_yaw"],
+                    walk_prompt,args.seed,right_hand=(hands,hands_at))
         segment("operate", "segments/operate", q[pre:], indices[pre:]-operate_start,
-                meta["stance_xy"], meta["stance_yaw"], PROMPT, args.seed+1)
+                meta["stance_xy"], meta["stance_yaw"], prompt, args.seed+1)
     else:
-        segment("operate", ".", q, indices, meta["start_xy"], meta["start_yaw"], PROMPT, args.seed)
+        segment("operate", ".", q, indices, meta["start_xy"], meta["start_yaw"], prompt, args.seed)
         meta["command"] = meta["segments"][0]["command"]
     meta["generator_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     meta["code_sha"] = os.environ.get("LAPTOP_CODE_SHA") or subprocess.check_output(
@@ -732,7 +855,8 @@ def prepare(args):
     np.savez(args.out / "keyframes.npz", qpos_xyzw=q, frames=meta["frames"])
     if args.run:
         for spec in meta["segments"]:
-            subprocess.run(spec["command"], cwd=args.kimodo, check=True)
+            if spec.get("command"):
+                subprocess.run(spec["command"], cwd=args.kimodo, check=True)
         join_walk_samples(args.out)
         align(args)
 
@@ -787,6 +911,8 @@ def join_walk_samples(out):
     # residual moves the operation relative to its table-centred origin.
     residual = shift * min(1., .010/max(np.linalg.norm(shift),1.e-9))
     residual_yaw = np.clip(turn, -.025, .025)
+    if "reused_walk" in meta:
+        residual, residual_yaw = shift, turn
     end = meta["walk_approach"]["stop_frame"]-n
     ramp = np.clip((np.arange(len(walk))-max(0,end-round(meta["fps"]))) /
                    max(1,min(end,round(meta["fps"]))), 0., 1.)
@@ -1087,7 +1213,7 @@ def align(args):
     basis = Rotation.from_euler("z", meta["start_yaw"])
     q[:, :3] = basis.apply(q[:, :3]) + np.r_[meta["start_xy"], 0.]
     q[:, 3:7] = (basis * Rotation.from_quat(q[:, [4, 5, 6, 3]])).as_quat()
-    robot = G1(args.kimodo)
+    robot = G1(args.kimodo,meta.get("interaction_profile","legacy"))
     raw_q = q.copy()
     grip = np.array(meta["grip"])
     hinge = np.array(meta["hinge"])
@@ -1095,16 +1221,23 @@ def align(args):
     offsets = np.stack([np.interp(t, ktime, col) for col in np.array(meta["offsets"]).T], axis=1)
     expected = np.interp(t, ktime, meta["angles"])
     stages = meta["stages"]
+    easy = meta.get("interaction_profile","legacy") != "legacy"
     locked_front = meta.get("version") == STABLE_FRONT_VERSION
     if meta.get("version") not in WALK_VERSIONS.values():
         raise ValueError("Use a supported template or reproject a native v13 sample")
-    phase = np.interp(t,ktime,[RELEASE_PHASE.get(s,0.) for s in stages])
-    rolls=np.interp(t,ktime,[press_roll(s,meta["second_press"]["profile"]) for s in stages])
-    loads=np.interp(t,ktime,[PRESS_LOAD.get(s,0.) for s in stages])
-    inboard=np.interp(t,ktime,[float(s in FIRST_GRASP_STAGES) for s in stages])
-    press_yaw_adjust = meta["second_press"].get("yaw_adjust_deg",0.)
-    relative_rot, pad, normals, pair = map(np.stack,zip(*[
-        hand_goal(meta["asset"],u,b,l,g,press_yaw_adjust) for u,b,l,g in zip(phase,rolls,loads,inboard)]))
+    if easy:
+        relative_rot,pad,normals,pair = [
+            np.repeat(value[None],len(t),axis=0) for value in hand_goal(meta["asset"],0.,first_grasp=1.)]
+        free_pitch = np.interp(t,ktime,[free_wrist_pitch(s,meta["interaction_profile"]) for s in stages])
+        relative_rot = Rotation.from_euler("y",free_pitch,degrees=True).as_matrix()@relative_rot
+    else:
+        phase = np.interp(t,ktime,[RELEASE_PHASE.get(s,0.) for s in stages])
+        rolls=np.interp(t,ktime,[press_roll(s,meta["second_press"]["profile"]) for s in stages])
+        loads=np.interp(t,ktime,[PRESS_LOAD.get(s,0.) for s in stages])
+        inboard=np.interp(t,ktime,[float(s in FIRST_GRASP_STAGES) for s in stages])
+        press_yaw_adjust = meta["second_press"].get("yaw_adjust_deg",0.)
+        relative_rot, pad, normals, pair = map(np.stack,zip(*[
+            hand_goal(meta["asset"],u,b,l,g,press_yaw_adjust) for u,b,l,g in zip(phase,rolls,loads,inboard)]))
 
     def measure(poses):
         hands = [robot.fk(pose, "right_wrist_yaw_link") for pose in poses]
@@ -1206,7 +1339,7 @@ def align(args):
         walk_diagnostics = dict(walk_arm_correction_rad=q[:pre,right_arm]-raw_q[:pre,right_arm],
             walk_guard_delta_rad=delta, walk_raw_desk_lid_clearance_m=walk_clearances(
                 robot,raw_q[:pre],walk_scene(meta)), walk_desk_lid_clearance_m=after)
-    source_frame = settle_free_motion(q,arm,stages,frames,fps,meta["free_motion"])
+    source_frame = np.arange(len(q)) if easy else settle_free_motion(q,arm,stages,frames,fps,meta["free_motion"])
     # Store target diagnostics on the same clock as the hand after release.
     source_t = source_frame/fps
     for values in (pad,normals,target_xyz,offsets):
@@ -1216,7 +1349,8 @@ def align(args):
     anchored = anchor(corrected)
     stage_index = np.searchsorted(frames,np.arange(len(q)),side="right")-1
     contact = np.array(meta["contacts"])[stage_index]
-    contact[np.arange(len(q))>frames[stages.index("hold")]] = 0
+    if not easy:
+        contact[np.arange(len(q))>frames[stages.index("hold")]] = 0
     travel = np.interp(t, ktime, meta["fingers"])
     # A close command latches at reach-around, and switches to open while
     # the thumb is still arrested by the lid. Never infer either event from
@@ -1238,12 +1372,14 @@ def align(args):
         material = distal_point(np.array(point)+shift,fraction,c,name=="thumb")-shift
         tips.append(wrist_pos+wrist_rot.apply(material))
     thumb,index,middle = tips
-    dorsal = np.arange(len(q))>=frames[stages.index("clear")]
-    dorsal_point = distal_point(PRESS+PAIR_HALF_WIDTH,0.,travel[dorsal],False)
-    index[dorsal] = wrist_pos[dorsal] + wrist_rot[dorsal].apply(dorsal_point)
-    middle[dorsal] = index[dorsal]-wrist_rot[dorsal].apply(2*PAIR_HALF_WIDTH)
+    if not easy:
+        dorsal = np.arange(len(q))>=frames[stages.index("clear")]
+        dorsal_point = distal_point(PRESS+PAIR_HALF_WIDTH,0.,travel[dorsal],False)
+        index[dorsal] = wrist_pos[dorsal] + wrist_rot[dorsal].apply(dorsal_point)
+        middle[dorsal] = index[dorsal]-wrist_rot[dorsal].apply(2*PAIR_HALF_WIDTH)
     face_height = grip[2]+{"00006":.00213,"00014":.00254,"00015":.00183}[meta["asset"]]
-    for i in range(frames[stages.index("above")],frames[stages.index("lift")]+1):
+    press_frames = () if easy else range(frames[stages.index("above")],frames[stages.index("lift")]+1)
+    for i in press_frames:
         lid_normal = Rotation.from_euler("y",anchored[i]).apply([0.,0.,1.])
         local_normal = wrist_rot[i].inv().apply(lid_normal)
         # Resolve open-target compliance independently per digit. This is
@@ -1290,11 +1426,17 @@ def align(args):
         right_pad_normal_gap_m=np.einsum("ij,ij->i", index-thumb, axis),
         finger_command=commands, hand_closure=commands.astype(np.float32),
         stage_names=meta["stages"], stage_frames=frames, **walk_diagnostics)
+    if easy:
+        boundaries = [frames[stages.index(s)] for s in meta["interaction_phase_starts"][1:]]
+        data.update(interaction_profile=meta["interaction_profile"],interaction_phase_names=EASY_PHASES,
+                    interaction_phase=np.searchsorted(boundaries,np.arange(len(q)),side="right").astype(np.uint8))
     if meta["mode"]=="walk_close":
         project_planted_reference(data,robot,meta)
         if meta["version"] != WALK_VERSIONS["v14"]:
             plant_feet(data, robot, meta)
-            if meta["version"] == WALK_VERSIONS["v19"] or locked_front:
+            if "reused_walk" in meta:
+                reuse_walk.restore_stride(data,meta)
+            elif meta["version"] == WALK_VERSIONS["v19"] or locked_front:
                 from grail.laptop_data.ground_walk import correct_support
                 try:
                     contacts = correct_support(data,robot,meta["walk_approach"]["stop_frame"])
@@ -1420,6 +1562,7 @@ if __name__ == "__main__":
     parser.add_argument("--asset", choices=ASSETS, default="00015")
     parser.add_argument("--mode", choices=("close_only", "walk_close"), default="close_only")
     parser.add_argument("--walk-version", choices=WALK_VERSIONS, default="v14")
+    parser.add_argument("--interaction-profile", choices=INTERACTION_PROFILES, default="legacy")
     parser.add_argument("--walk-guide", type=Path, help="GRAIL guide NPZ or library JSON exported by walk_compare")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fps", type=float, default=30.)

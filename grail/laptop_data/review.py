@@ -92,7 +92,18 @@ def compare_human(directory, source, ref, stages, physical=False):
         out = directory/"human_comparison.mp4"
     if digest != sources[0]["sha256"]:
         out = out.with_stem(out.stem+"_"+source.stem[:8])
-    robot = cv2.VideoCapture(str(robot_video))
+    if not robot_video.is_file():
+        # replay --render-hz uses endpoint-inclusive nearest source indices.
+        sampled = robot_video.with_name(robot_video.name.replace("_views.mp4","_cpu_15hz_views.mp4"))
+        if not sampled.is_file():
+            raise FileNotFoundError(robot_video)
+        robot_video = sampled
+        robot = cv2.VideoCapture(str(sampled))
+        count = int(robot.get(cv2.CAP_PROP_FRAME_COUNT))
+        times = times[np.rint(np.linspace(0,len(times)-1,count)).astype(int)]
+        video_fps = robot.get(cv2.CAP_PROP_FPS)
+    else:
+        robot = cv2.VideoCapture(str(robot_video))
     try:
         frames = []
         while True:

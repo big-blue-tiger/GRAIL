@@ -26,7 +26,8 @@ def trial_data(path, dt):
         rotation = Slerp(t, Rotation.from_quat(ref["root_rot"]))(time)
         av = (rotation[1:]*rotation[:-1].inv()).as_rotvec()/dt
         states = np.c_[xyz,rotation.as_quat()[:,[3,0,1,2]],np.gradient(xyz,dt,axis=0),np.vstack([av,av[-1]])]
-        pre = int(ref["stage_frames"][list(ref["stage_names"]).index("pregrasp")])
+        stages = dict(zip(ref["stage_names"].tolist(), ref["stage_frames"].tolist()))
+        pre = stages["pregrasp"]
         return dict(path=path,asset=str(ref["asset"]),names=ref["dof_names"].tolist(),
             q=q,qd=np.gradient(q,dt,axis=0),root=states,
             hand=binary_commands(ref)[np.searchsorted(t,time,side="right")-1],
@@ -35,6 +36,8 @@ def trial_data(path, dt):
             hinge=(np.asarray(metadata["hinge"])-metadata["base"]).tolist(),
             stance=(ref["root_trans_offset"][pre,:2]-metadata["hinge"][:2]).tolist(),
             stance_alignment=metadata.get("stance_alignment","oblique"),
+            mode=metadata.get("mode", "close_only"),
+            single_stroke="near_closed_hold" in stages,
             ts=t,expected=ref["expected_angle_rad"])
 
 
@@ -43,6 +46,7 @@ def replay_batch(env, manager, trials, fixture_hash, offline_ground=False):
     from gear_sonic.envs.manager_env.laptop_task import TIP_LINKS
 
     print(f"Resetting fixture for {len(trials)} environments",flush=True)
+    env._finger_primitive_actions_raw = None
     env.reset()
     task = env.command_manager.get_term("motion")
     robot = task.robot
@@ -94,6 +98,7 @@ def replay_batch(env, manager, trials, fixture_hash, offline_ground=False):
         if (i+1) % env.cfg.decimation:
             continue
         env.common_step_counter += 1
+        env._finger_primitive_actions_raw = 2 * travel[i] - 1
         task.measure()
         frame = task.snapshot()
         frame["finger_command"] = travel[i]
@@ -196,6 +201,8 @@ def inspect(args):
     first = trial_data(files[0],float(manager.sim_dt))
     key = first["asset"]
     manager.laptop_assets = [key]
+    manager.laptop_single_stroke = first["single_stroke"]
+    manager.laptop_mode = first["mode"]
     manager.laptop_usd_dir = str(args.usd_dir)
     geometry_keys = ("hinge","grip","stance","stance_alignment")
     manager.laptop_geometry = {key:{name:first[name] for name in geometry_keys}}
@@ -223,6 +230,8 @@ def inspect(args):
                 raise ValueError("Every trial in a batch must use the same laptop and robot")
             if any(t["stance_alignment"]!=first["stance_alignment"] for t in batch):
                 raise ValueError("Every trial in the fixture must use the same stance alignment")
+            if any((t["mode"], t["single_stroke"]) != (first["mode"], first["single_stroke"]) for t in batch):
+                raise ValueError("Every trial in the fixture must use the same task and closing sequence")
             batch += [batch[-1]] * (env.num_envs-len(batch))
             replay_batch(env,manager,batch,fixture_hash,args.offline_ground)
     finally:

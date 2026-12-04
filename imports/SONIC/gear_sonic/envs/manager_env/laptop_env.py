@@ -15,12 +15,13 @@ from isaaclab.terrains import TerrainImporter
 from isaaclab.utils import configclass
 
 from gear_sonic.envs.manager_env.laptop_task import (
-    FRONT_HEADING_TOLERANCE_DEG, FRONT_LATERAL_TOLERANCE_M,
+    CLOSE_HOLD_S, FRONT_HEADING_TOLERANCE_DEG, FRONT_LATERAL_TOLERANCE_M, WITHDRAWAL_GRACE_S,
     LaptopCommandCfg, TIP_LINKS, laptop_state, reference_quality_reward, task_done, task_reward, teacher_obs,
 )
 from gear_sonic.envs.manager_env.mdp.micro_step_reward import MicroStepPenalty
 from gear_sonic.envs.manager_env.modular_tracking_env_cfg import ModularTrackingEnvCfg
 from gear_sonic.envs.wrapper.manager_env_wrapper import ManagerEnvWrapper
+from gear_sonic.trl.utils.common import custom_instantiate
 
 
 @configclass
@@ -125,23 +126,32 @@ class LaptopEnvCfg(ModularTrackingEnvCfg):
     def wrapper_type(self):
         return LaptopWrapper
 
-    def __init__(self, config, actions, observations, **kwargs):
+    def __init__(self, config, actions, observations, rewards=None, **kwargs):
         # Retain the exact carry student's history and frozen decoder history.
         # Build the other groups here so carry-specific terms cannot be run.
         obs = {"_target_": observations["_target_"],
                "proprio_obs": observations["proprio_obs"], "policy_atm": observations["policy_atm"]}
         package = "gear_sonic.envs.manager_env."
         empty = lambda module: {"_target_": package + module}
-        rewards = "LaptopRewards"
+        reward_class = "LaptopRewards"
         tracking_gait = False
         if config.get("laptop_reference_rewards", False) and not config["laptop_independent"]:
             tracking_gait = config["laptop_mode"] == "walk_close" and config.get("laptop_walk_gait_rewards", False)
-            rewards = "LaptopWalkingRewards" if tracking_gait else "LaptopReferenceRewards"
+            reward_class = "LaptopWalkingRewards" if tracking_gait else "LaptopReferenceRewards"
         super().__init__(config=config, actions=actions, observations=obs,
                          commands=empty("mdp.commands.CommandsCfg"),
-                         rewards=empty("laptop_env." + rewards), terminations=empty("laptop_env.LaptopTerminations"),
+                         rewards=empty("laptop_env." + reward_class), terminations=empty("laptop_env.LaptopTerminations"),
                          events=empty("mdp.events.EventCfg"), curriculum=empty("mdp.curriculum.CurriculumCfg"),
                          recorders=empty("mdp.recorders.RecordersCfg"))
+        if config.get("laptop_single_stroke", False):
+            self.rewards.action_rate = self.rewards.joint_acceleration = None
+            shared_regularizers = ["action_rate_l2", "meta_action_rate_l2", "action_acc_l2", "joint_acc_l2",
+                                   "feet_slip", "body_table_contact_penalty"]
+            tracking_gait = config["laptop_mode"] == "walk_close"
+            if tracking_gait:
+                shared_regularizers.append("micro_step_penalty")
+            for name in shared_regularizers:
+                setattr(self.rewards, name, custom_instantiate(rewards[name], _recursive=True))
         if config.get("laptop_offline_ground", False):
             self.scene.terrain.class_type = LaptopLocalGround
         self.observations.policy = SceneObservation()
@@ -175,7 +185,8 @@ class LaptopEnvCfg(ModularTrackingEnvCfg):
             self.scene.table.init_state.pos = (.14, 0., z - .02)
             self.scene.laptop.init_state.pos = (x, y, z + .001)
             self.scene.laptop.init_state.joint_pos = {"hinge": fixture["angle_rad"]}
-        self.scene.replicate_physics = len(paths) == 1
+        # The locked, repositionable table needs independent actors for its per-environment height.
+        self.scene.replicate_physics = len(paths) == 1 and config["laptop_mode"] != "walk_close"
         self.scene.contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*_ankle_roll_link",
                                                     history_length=0, track_air_time=tracking_gait)
         self.scene.table.spawn.physics_material = sim.RigidBodyMaterialCfg(
@@ -231,6 +242,8 @@ class LaptopWrapper(ManagerEnvWrapper):
         action = self.env.action_manager.get_term("joint_pos")
         hand_frame_names = list(self.env.scene["hand_frames"].data.target_frame_names)
         spec = dict(code_sha=code_sha, seed=int(config.seed), mode=task.mode,
+            closing_sequence="single_stroke" if task.single_stroke else "return_press",
+            success_hold_s=CLOSE_HOLD_S,
             num_envs=int(config.num_envs), total_iterations=int(config.algo.config.num_learning_iterations),
             training_config_sha256=hashlib.sha256((output/"config.yaml").read_bytes()).hexdigest(),
             base_checkpoint=str(checkpoint), base_sha256=base_hash, control_hz=1/self.env.step_dt,
@@ -267,6 +280,8 @@ class LaptopWrapper(ManagerEnvWrapper):
                                finger_travel=row[67:69]),
             references=bank.provenance, reference_manifest_sha256=bank.manifest_sha256,
             bc_end_iteration=int(config.algo.config.ppo_bc_loss_schedule.end_iteration))
+        if task.single_stroke:
+            spec["withdrawal_grace_s"] = WITHDRAWAL_GRACE_S
         solver_iterations = self.config.get("laptop_solver_iterations")
         if solver_iterations is not None:
             spec["laptop_solver_iterations"] = list(solver_iterations)
