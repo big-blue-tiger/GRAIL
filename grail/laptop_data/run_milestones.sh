@@ -8,7 +8,7 @@ task=${3:-}
 [[ $run_id =~ ^[0-9]{8}_[a-zA-Z0-9_-]+$ ]]
 day="${run_id:0:4}-${run_id:4:2}-${run_id:6:2}"
 data="$root/data/laptop_easy_data"
-remote_repo=/home/GRAIL
+remote_repo=/workspace/GRAIL
 host=ygc@202.120.37.249
 transport='ssh -p 9991 -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=60 -o ServerAliveCountMax=10'
 isaac=/workspace/isaaclab/isaaclab.sh
