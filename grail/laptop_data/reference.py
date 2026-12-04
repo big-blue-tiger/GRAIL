@@ -159,7 +159,7 @@ EASY_PROMPT = ("Stand centered and balanced with both feet planted and the left 
                "arc with the wrist and elbow. Pause with the lid nearly shut. Draw the thumb "
                "out toward the body as the outside fingers finish lowering the rim, "
                "pull the hand clear and only then spread the fingers in the air.")
-INTERACTION_PROFILES = ("legacy", "easy_v1", "easy_v2", "easy_v3")
+INTERACTION_PROFILES = ("legacy", "easy_v1", "easy_v2", "easy_v3", "easy_v6")
 EASY_PHASES = ("approach", "pinch", "downstroke", "near_closed_hold", "withdrawal", "air_open")
 EASY_HUMAN = dict(filename="34e9869543125c04a445770e4efc3c13.mp4",
     sha256="f9e76df57d625713368a31d8b514d502c6e4ff489706228f76cc4105dcb49935",
@@ -203,13 +203,26 @@ def easy_stages(theta, travel, interaction):
     if interaction in ("easy_v2","easy_v3"):
         times.update(rotate=2.65, low=2.98, near_closed_hold=3.40, withdraw=4.10,
                      thumb_clear=4.40, closed=4.60, clear=4.80, air_open=4.97, spread=5.50, leave=5.80)
-    if interaction == "easy_v3":
+    if interaction in ("easy_v3","easy_v6"):
         # A shorter, slightly outboard air retreat accommodates a flexed
         # elbow while keeping every digit clear of the rim when it opens.
         rows[-2] = ("spread",0.,[-.106,-.041,.081],0.,0)
         rows[-1] = ("leave",0.,[-.111,-.049,.095],0.,0)
         times.update(rotate=2.70, low=3.07, near_closed_hold=3.53, withdraw=4.18,
                      thumb_clear=4.48, closed=4.68, clear=4.88, air_open=5.05, spread=5.58, leave=5.88)
+    if interaction == "easy_v6":
+        # Slide out nearly parallel to the closed base before lifting or
+        # opening. Keep the middle pad loaded through the closed keyframe.
+        rows[-4:] = [
+            ("clear",0.,[-.089,-.012,.004],travel,0),
+            ("air_open",0.,[-.112,-.023,.017],travel,0),
+            ("spread",0.,[-.124,-.041,.066],0.,0),
+            ("leave",0.,[-.130,-.047,.080],0.,0),
+        ]
+        times.update(preshape=1.03, align=1.51, engage=1.68, pinch=1.96, settle=2.15,
+                     rotate=2.90, low=3.40, near_closed_hold=3.85, withdraw=4.42,
+                     thumb_clear=4.80, closed=5.02, clear=5.34, air_open=5.53,
+                     spread=6.03, leave=6.24)
     return [(s,times[s],a,p,c,h) for s,a,p,c,h in rows], times
 
 
@@ -219,6 +232,8 @@ def easy_hand_goal(asset, free_pitch=0.):
 
 
 def free_wrist_pitch(stage, interaction):
+    if interaction == "easy_v6":
+        return {"air_open":3., "spread":13., "leave":16.}.get(stage,0.)
     if interaction == "easy_v3":
         return {"air_open":8., "spread":20., "leave":24.}.get(stage,0.)
     if interaction == "easy_v2":
@@ -390,7 +405,7 @@ class G1:
         self.upper_limits = np.array(self.bounds)[self.upper].T
         self.upper_limits[:,3:] = np.deg2rad([[5.,-65.,-55.,-55.,-25.,-15.,-8.],
                                               [115.,65.,55.,55.,25.,15.,25.]])
-        if interaction == "easy_v3":
+        if interaction in ("easy_v3","easy_v6"):
             self.upper_limits[0,3] = np.deg2rad(20.)
 
     def fk(self, q, link):
@@ -711,6 +726,10 @@ def template(args, g1):
             travel_s = max(travel_s, walk_guide["duration_s"]*distance/walk_guide["distance_m"])
         walk_sec = travel_s + round(1.4*args.fps)/args.fps
     q = g1.standing(stance, final_yaw)
+    if interaction == "easy_v6":
+        # Bring the unloaded hand towards the hip and clear of the desk as
+        # the waist follows the opposite shoulder into the loaded stroke.
+        q[7+g1.names.index("left_shoulder_pitch_joint")] = np.deg2rad(37.)
     for name, sec, angle, offset, finger, contact in stages:
         lid = Rotation.from_euler("y", angle).as_matrix()
         if easy:
@@ -812,6 +831,15 @@ def prepare(args):
         constraints = [constraint("fullbody",poses,indices)]
         if right_hand is not None:
             constraints.append(constraint("right-hand",*right_hand))
+        if name == "operate" and meta.get("interaction_profile") == "easy_v6":
+            # Guide the free hand between its wide-spaced endpoint poses.
+            # The grip and the loaded arc keep their exact full-body anchors.
+            stages = meta["stages"][-len(poses):]
+            starts = [stages.index(s) for s in ("pregrasp","preshape","clear","air_open")]
+            middle = [(indices[i]+indices[i+1])//2 for i in starts]
+            hand_poses = PchipInterpolator(indices,poses,axis=0)(middle)
+            constraints.append(constraint("right-hand",hand_poses,middle))
+            meta["operation_hand_guide_frames"] = list(map(int,middle))
         load_constraints_lst(constraints, skeleton)
         (target/"constraints.json").write_text(json.dumps(constraints, allow_nan=False))
         count = int(indices[-1])+1
@@ -831,11 +859,19 @@ def prepare(args):
         prompt += " Keep a brisk, even stroke, pause briefly and relax the wrist as the fingers spread away from the rim."
     if meta.get("interaction_profile") == "easy_v3":
         prompt += " Keep a soft bend in the right elbow as the hand withdraws slightly out to the right."
+    if meta.get("interaction_profile") == "easy_v6":
+        prompt += (" Rest the left hand beside the left hip with the elbow loosely bent, "
+                   "keep it behind the desk edge throughout, allow the right elbow and wrist "
+                   "to follow the lid together, slide the closed fingers clear of the rim "
+                   "before gently lifting and spreading them.")
     if args.mode == "walk_close":
         pre = meta["stages"].index("pregrasp")
         operate_start = indices[pre]
         if "reused_walk" in meta:
+            parked = q[pre,7+g1.names.index("left_shoulder_pitch_joint")]
             reuse_walk.write_segment(args.out,meta,g1,q[pre])
+            if meta.get("interaction_profile") == "easy_v6":
+                q[pre,7+g1.names.index("left_shoulder_pitch_joint")] = parked
         else:
             full,full_at,hands,hands_at = walk_arm_constraints(g1,meta,q[0],q[pre])
             meta["walk_approach"]["right_hand_frames"] = hands_at
@@ -1222,6 +1258,10 @@ def align(args):
     expected = np.interp(t, ktime, meta["angles"])
     stages = meta["stages"]
     easy = meta.get("interaction_profile","legacy") != "legacy"
+    smooth_stroke = meta.get("interaction_profile") == "easy_v6"
+    if smooth_stroke:
+        offsets = PchipInterpolator(ktime,meta["offsets"],axis=0)(t)
+        expected = PchipInterpolator(ktime,meta["angles"])(t)
     locked_front = meta.get("version") == STABLE_FRONT_VERSION
     if meta.get("version") not in WALK_VERSIONS.values():
         raise ValueError("Use a supported template or reproject a native v13 sample")
@@ -1229,6 +1269,8 @@ def align(args):
         relative_rot,pad,normals,pair = [
             np.repeat(value[None],len(t),axis=0) for value in hand_goal(meta["asset"],0.,first_grasp=1.)]
         free_pitch = np.interp(t,ktime,[free_wrist_pitch(s,meta["interaction_profile"]) for s in stages])
+        if smooth_stroke:
+            free_pitch = PchipInterpolator(ktime,[free_wrist_pitch(s,"easy_v6") for s in stages])(t)
         relative_rot = Rotation.from_euler("y",free_pitch,degrees=True).as_matrix()@relative_rot
     else:
         phase = np.interp(t,ktime,[RELEASE_PHASE.get(s,0.) for s in stages])
@@ -1278,6 +1320,10 @@ def align(args):
         if j + 2 == len(frames) or meta["angles"][j + 2] == meta["angles"][j + 1]:
             weights *= np.minimum(1., (np.arange(b - a, 0, -1) - .5) / ramp)
         timing[a + 1:b + 1] = meta["angles"][j] - arc * np.cumsum(weights) / weights.sum()
+    if smooth_stroke:
+        # The continuous slope through rotate/low avoids switching wrist
+        # speed at these guides. Keep a contribution from the native hand.
+        timing = .85*expected+.15*timing
     keyposes = np.load(args.out / "keyframes.npz")["qpos_xyzw"]
     arm = 7 + np.array(robot.upper)
     left = [7 + i for i, name in enumerate(robot.names)
@@ -1286,6 +1332,17 @@ def align(args):
     pre = frames[stages.index("pregrasp")]
     if locked_front:
         keep_pelvis_front(q,meta,pre)
+    waist_reference = raw_q[:,7+np.array(robot.waist)]
+    if smooth_stroke:
+        waist_guide = PchipInterpolator(ktime,keyposes[:,7+np.array(robot.waist)],axis=0)(t)
+        waist_reference = .7*waist_guide+.3*gaussian_filter1d(waist_reference,.12*fps,axis=0)
+        if meta["mode"] == "walk_close":
+            # Complete the change from the natural arm swing to the tucked
+            # left hand over the planted raise, beginning after foot plant.
+            stop = meta["walk_approach"]["stop_frame"]
+            u = np.linspace(0.,1.,pre-stop+1)
+            weight = (u**3*(10.-15.*u+6.*u**2))[:,None]
+            q[stop:pre+1,left] += weight*(keyposes[-1,left]-q[stop:pre+1,left])
     enter_stages = [stages.index(s) for s in ("pregrasp", "preshape")]
     enter_frames = frames[enter_stages]
     enter_poses = keyposes[enter_stages][:, arm].copy()
@@ -1296,15 +1353,26 @@ def align(args):
         goal[arm] = seed
         for _ in range(3):
             robot.reach(goal, target_xyz[i], wrist_orient[i], pad[i],
-                        waist_reference=raw_q[i,7+np.array(robot.waist)])
+                        waist_reference=waist_reference[i])
         return goal[arm]
     enter_poses[-1] = anchor_pose(enter_frames[-1], enter_poses[-1])
+    if smooth_stroke:
+        align_stage = stages.index("align")
+        following = anchor_pose(frames[align_stage], enter_poses[-1])
+        # Match the approach velocity to the subsequent motion of the hand
+        # as it surrounds the rim. Start at rest after the planted raise.
+        entry_curve = PchipInterpolator(
+            [pre-1,*enter_frames,frames[align_stage]],
+            [enter_poses[0],*enter_poses,following],axis=0)
 
     previous = enter_poses[0].copy()
     velocity = np.zeros_like(previous)
     arm_rate = 160. if locked_front else 180.
     step = np.deg2rad([arm_rate]*7+[70.]*3)/fps
     accel = np.deg2rad([1500.]*7+[480.]*3)/fps**2
+    if smooth_stroke:
+        step = np.deg2rad([115.]*7+[60.]*3)/fps
+        accel = np.deg2rad([720.]*7+[360.]*3)/fps**2
     joint_limits = robot.upper_limits
     approach = max(1, round((.20 if meta["mode"]=="walk_close" else .90)*fps))
     for i in range(max(0, pre - approach), len(q)):
@@ -1321,12 +1389,14 @@ def align(args):
             u = np.clip((i-enter_frames[0])/(enter_frames[1]-enter_frames[0]),0.,1.)
             u = u*u*(3.-2.*u)
             desired = (1.-u)*enter_poses[0]+u*enter_poses[1]
+            if smooth_stroke:
+                desired = entry_curve(max(pre,i))
             next_pose = np.clip(desired, bounds[0], bounds[1])
         else:
             goal_pose = q[i].copy()
             goal_pose[arm] = previous
             next_pose = robot.reach(goal_pose, target_xyz[i], wrist_orient[i], pad[i],
-                                    bounds,raw_q[i,7+np.array(robot.waist)])[arm]
+                                    bounds,waist_reference[i])[arm]
         velocity = next_pose-previous
         previous = next_pose
 
@@ -1352,6 +1422,8 @@ def align(args):
     if not easy:
         contact[np.arange(len(q))>frames[stages.index("hold")]] = 0
     travel = np.interp(t, ktime, meta["fingers"])
+    if smooth_stroke:
+        travel = PchipInterpolator(ktime,meta["fingers"])(t)
     # A close command latches at reach-around, and switches to open while
     # the thumb is still arrested by the lid. Never infer either event from
     # the measured or interpolated finger position.
