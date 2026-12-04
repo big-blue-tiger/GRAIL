@@ -60,7 +60,7 @@ train() {
         folder="$model_root/n$parallel"
         mkdir "$folder"
         # Previously queued Isaac jobs can briefly occupy the same card during startup.
-        until free=$(nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=memory.free --format=csv,noheader,nounits) \
+        until free=$(nvidia-smi -i "$gpu" --query-gpu=memory.free --format=csv,noheader,nounits) \
                 && [[ $free =~ ^[0-9]+$ ]] && (( free >= 12500 )); do
             sleep 20
         done

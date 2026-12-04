@@ -26,18 +26,24 @@ def select_vulkan_gpu(environment):
                                           stderr=subprocess.DEVNULL, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return 0
+    memory_by_uuid = {}
+    try:
+        devices = subprocess.run(["nvidia-smi", "-L"], env=environment, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    for index, uuid in re.findall(r"^GPU (\d+):.*\(UUID: GPU-([\da-fA-F-]+)\)", devices.stdout, re.MULTILINE):
+        try:
+            memory = subprocess.check_output(["nvidia-smi", "-i", index, "--query-gpu=memory.free",
+                                             "--format=csv,noheader,nounits"], env=environment,
+                                             stderr=subprocess.DEVNULL, text=True, timeout=5)
+            memory_by_uuid[uuid] = int(memory.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
     candidates = []
     for match in re.finditer(r"^GPU(\d+):\s*\n(.*?)(?=^GPU\d+:|\Z)", summary, re.MULTILINE | re.DOTALL):
         uuid = re.search(r"deviceUUID\s*=\s*([\da-fA-F-]+)", match[2])
-        if uuid is None:
-            continue
-        try:
-            memory = subprocess.check_output(["nvidia-smi", "-i", f"GPU-{uuid[1]}", "--query-gpu=memory.free",
-                                             "--format=csv,noheader,nounits"], env=environment,
-                                             stderr=subprocess.DEVNULL, text=True, timeout=5)
-            candidates.append((int(memory.strip()), int(match[1])))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            continue
+        if uuid is not None and uuid[1] in memory_by_uuid:
+            candidates.append((memory_by_uuid[uuid[1]], int(match[1])))
     return max(candidates, key=lambda item: item[0])[1] if candidates else 0
 
 
