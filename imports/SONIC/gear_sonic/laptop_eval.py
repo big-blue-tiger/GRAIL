@@ -162,6 +162,7 @@ def evaluate(cfg, args, cases):
                 checkpoint = torch.load(stream, map_location=env.device, weights_only=False)
             policy.to(env.device).load_state_dict(checkpoint["policy_state_dict"], strict=True)
             policy.eval()
+            checkpoint_iteration = getattr(checkpoint.get("state"), "global_step", None)
             del checkpoint
         task = raw_env.command_manager.get_term("motion")
         origin = raw_env.scene.env_origins
@@ -286,6 +287,8 @@ def evaluate(cfg, args, cases):
                       by_asset=summary, episodes=results)
         if args.checkpoint:
             report["checkpoint_sha256"] = checkpoint_sha256
+            if checkpoint_iteration is not None:
+                report["checkpoint_iteration"] = int(checkpoint_iteration)
             report["action_selection"] = "sampled" if args.sample_actions else "mean"
         if sector_errors is not None:
             report["max_sector_reset_error"] = sector_errors

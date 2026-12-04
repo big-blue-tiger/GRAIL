@@ -199,6 +199,42 @@ def verify_io_and_grasp(trace, path):
     return grasped
 
 
+def verify_opening_measurement(trace, contract, path):
+    """Recompute finger opening error using the actual joint states and the saved action mapping."""
+    settings = contract["physical_hand_opening"]
+    hand = contract["hand_mapping"]["primitive_action_map"]["right"]
+    names = hand["dof_names"]
+    actuator_indices = [contract["joint_names"].index(name) for name in names]
+    trace_order = trace["dof_names"].tolist()
+    trace_indices = [trace_order.index(name) for name in names]
+    scale = np.asarray(contract["joint_action_scale_rad"])[actuator_indices]
+    offset = np.asarray(contract["joint_action_offset_rad"])[actuator_indices]
+    opened, closed = np.asarray(hand["pos_0"]), np.asarray(hand["pos_1"])
+    target = opened * scale + offset
+    tolerance = np.maximum(settings["tolerance_fraction_of_travel"] * np.abs((closed - opened) * scale),
+                           settings["minimum_joint_tolerance_rad"])
+    error = np.abs(trace["dof"][:, trace_indices] - target)
+    if (not {"right_open_error_rad", "right_open_tolerance_rad"} <= set(trace.files)
+            or trace["right_open_error_rad"].shape != error.shape
+            or trace["right_open_tolerance_rad"].shape != error.shape
+            or not np.allclose(trace["right_open_error_rad"], error, atol=1.e-6, rtol=1.e-6)
+            or not np.allclose(trace["right_open_tolerance_rad"], tolerance, atol=1.e-6, rtol=1.e-6)):
+        raise ValueError(f"The raw right-hand joints disagree with the measured opening in {path}")
+
+
+def rollout_quality(episodes):
+    fields = ("walk_moving_speed_m_s", "walk_short_step_fraction", "walk_lr_mean_step_difference_m",
+              "walk_pelvis_tilt_p95_deg", "manipulation_pelvis_tilt_p95_deg",
+              "peak_right_arm_joint_speed_deg_s", "max_base_shift_mm", "air_open_s")
+    results = {}
+    for name in fields:
+        values = [row[name] for row in episodes if row.get(name) is not None]
+        if values:
+            results[name] = dict(cases=len(values), median=float(np.median(values)),
+                                 p90=float(np.quantile(values, .90)))
+    return results
+
+
 def verify_holdout(directory, checkpoint):
     report = json.loads((directory / "evaluation.json").read_text())
     action_selection = report.get("action_selection")
@@ -220,6 +256,11 @@ def verify_holdout(directory, checkpoint):
     seed = int(report["seed"])
     cases = evaluation_cases(CASES_PER_ASSET, seed)
     source = verify_training_bundle(checkpoint, seed, cases)
+    contract = json.loads((checkpoint.parent / "laptop_io.json").read_text())
+    iteration = report.get("checkpoint_iteration")
+    if "physical_hand_opening" in contract or iteration is not None:
+        if type(iteration) is not int or not source["bc_end_iteration"] < iteration <= source["total_iterations"]:
+            raise ValueError("The evaluated checkpoint must contain updates after BC reached zero")
     single_stroke = report.get("closing_sequence") == "single_stroke"
     expected = {(asset, case) for asset in ASSETS for case in range(CASES_PER_ASSET)}
     seen = set()
@@ -238,6 +279,8 @@ def verify_holdout(directory, checkpoint):
         with np.load(path, allow_pickle=False) as trace:
             if single_stroke != ("loaded_close_progress_rad" in trace):
                 raise ValueError(f"Reported closing sequence does not match the evidence in {path}")
+            if "physical_hand_opening" in contract:
+                verify_opening_measurement(trace, contract, path)
             verify_sector_case(trace, cases[case], seed, path)
             verify_scene_flags(trace, path)
             physical_success = verify_closure(trace, path)
@@ -265,6 +308,7 @@ def verify_holdout(directory, checkpoint):
 
     audited = {}
     representatives = {}
+    quality = {}
     for asset in ASSETS:
         summary = {
             "cases": CASES_PER_ASSET,
@@ -277,18 +321,21 @@ def verify_holdout(directory, checkpoint):
         audited[asset] = summary
         entries = [(name, item) for name, item in traces.items() if item["asset"] == asset]
         successful = [(name, item) for name, item in entries if item["success"]]
-        cohort = successful or [(name, item) for name, item in entries
-                                if item["reason"] == failures[asset].most_common(1)[0][0]]
+        complete = [(name, item) for name, item in successful if item.get("air_open_s") is not None]
+        cohort = complete or successful or [(name, item) for name, item in entries
+                                            if item["reason"] == failures[asset].most_common(1)[0][0]]
         cohort.sort(key=lambda entry: (entry[1]["duration_s"], entry[1]["case"]))
         representatives[asset] = cohort[len(cohort)//2][0]
+        quality[asset] = rollout_quality([item for _, item in successful])
     passed = all(totals[asset]["success"] >= 80 for asset in ASSETS)
     if report["full_holdout_passed"] != passed:
         raise ValueError("Reported full holdout decision differs from the audited result")
     return {
-        "checkpoint_sha256": report["checkpoint_sha256"], "seed": seed, "action_selection": action_selection,
+        "checkpoint_sha256": report["checkpoint_sha256"], "checkpoint_iteration": iteration,
+        "seed": seed, "action_selection": action_selection,
         "full_holdout_passed": passed,
         "live_reset_max_errors": reset_errors, "by_asset": audited,
-        "representative_traces": representatives, "episodes": traces,
+        "representative_traces": representatives, "successful_rollout_quality": quality, "episodes": traces,
         "training_source": source,
     }
 
