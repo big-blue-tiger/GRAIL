@@ -115,7 +115,7 @@ evaluation_gpu() {
 }
 
 evaluate() {
-    local iteration=$1 checkpoint=$2 directory=$3 attempt device partial="$3.partial"
+    local iteration=$1 checkpoint=$2 directory=$3 attempt device partial="$3.partial" render_options=()
     if [[ ! -s $directory/evaluation.json ]]; then
         for attempt in 1 2 3; do
             device=$(evaluation_gpu)
@@ -131,10 +131,13 @@ evaluate() {
         done
         test -s "$directory/evaluation.json" || return 1
     fi
+    if [[ -n ${LAPTOP_RENDER_GPU:-} ]]; then
+        render_options=(--render-gpu "$LAPTOP_RENDER_GPU")
+    fi
     for attempt in 1 2 3; do
         if "$isaac" -p -m grail.laptop_data.milestone_export "$directory" \
                 --checkpoint "$checkpoint" --task "$task" --iteration "$iteration" --date "$day" \
-                --usd-dir "$usd" > "$directory.render.$attempt.log" 2>&1; then
+                --usd-dir "$usd" "${render_options[@]}" >> "$directory.render.$attempt.log" 2>&1; then
             test -s "$directory/export/SHA256SUMS"
             return
         fi
@@ -153,7 +156,8 @@ watch() {
     for iteration in "${milestones[@]}"; do
         printf -v name 'iter_%06d' "$iteration"
         directory="$evaluation_root/$name"
-        if [[ -s $directory/export/SHA256SUMS ]]; then
+        if [[ -s $directory/export/SHA256SUMS ]] \
+                && [[ $task != close_only || -s $directory/native/render_complete.json ]]; then
             continue
         fi
         printf '%s waiting for %s %s\n' "$(date -Is)" "$task" "$iteration"

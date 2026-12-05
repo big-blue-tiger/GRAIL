@@ -5,6 +5,7 @@ from datetime import date
 import json
 from pathlib import Path
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 
 from grail.laptop_data.archive_rollouts import digest, render_native
@@ -65,7 +66,7 @@ def representative_cases(episodes, count):
     return selected
 
 
-def render_episode(directory, episode, native_dir, stem, usd_dir):
+def render_episode(directory, episode, native_dir, stem, usd_dir, gpu=None):
     trace = directory / episode["trace"]
     trace_hash = digest(trace)
     movie = native_dir / f"{stem}.mp4"
@@ -77,7 +78,7 @@ def render_episode(directory, episode, native_dir, stem, usd_dir):
     with TemporaryDirectory(prefix=".native-", dir=native_dir) as workspace:
         copy = Path(workspace) / trace.name
         shutil.copy2(trace, copy)
-        rendered, renderer = render_native(copy, usd_dir, gpu=None, timeout=600)
+        rendered, renderer = render_native(copy, usd_dir, gpu=gpu, timeout=600)
         record = dict(episode=episode, video=movie.name, trace_sha256=trace_hash, video_renderer=renderer,
                       motion_metrics=inspect_episode(trace, episode, plot=False))
         result = Path(workspace) / metadata.name
@@ -88,45 +89,70 @@ def render_episode(directory, episode, native_dir, stem, usd_dir):
     return movie, metadata
 
 
-def export(directory, checkpoint, task, iteration, day, usd_dir):
-    report = read_evaluation(directory, checkpoint, task, iteration)
-    selected = representative_cases(report["episodes"], count=10)
-    native_dir = directory / "native"
-    native_dir.mkdir(exist_ok=True)
+def publish_selected(directory, checkpoint, report, task, iteration, selected, render):
     destination = directory / "export"
-    stamp = f"{day:%Y%m%d}_{'桌前合盖' if task == 'close_only' else '走路合盖'}-新版奖励-BC2000第{iteration:04d}次"
+    if (destination / "SHA256SUMS").is_file():
+        return
     with TemporaryDirectory(prefix=".export-", dir=directory) as workspace:
         stage = Path(workspace)
         videos = []
         for episode in selected:
-            stem = f"{stamp}-{episode['asset']}-{episode['case']:03d}_v01"
-            movie, metadata = render_episode(directory, episode, native_dir, stem, usd_dir)
+            movie, metadata = render(episode)
             videos.append(dict(video=movie.name, metadata=metadata.name, trace=episode["trace"],
                                asset=episode["asset"], case=episode["case"], reason=episode["reason"]))
             for file in (movie, metadata):
                 shutil.copy2(file, stage / file.name)
 
-        # Render the entire desk evaluation. For the multi-asset milestones, keep the full raw
-        # evaluations and render representative successes and failures from all three assets.
-        selected_traces = {episode["trace"] for episode in selected}
-        remaining = ([row for row in report["episodes"] if row["trace"] not in selected_traces]
-                     if task == "close_only" else [])
-        for episode in remaining:
-            stem = f"{stamp}-{episode['asset']}-{episode['case']:03d}_v01"
-            render_episode(directory, episode, native_dir, stem, usd_dir)
-
-        for trace in (selected_traces if task == "close_only" else {row["trace"] for row in report["episodes"]}):
+        for episode in (selected if task == "close_only" else report["episodes"]):
+            trace = episode["trace"]
             shutil.copy2(directory / trace, stage / trace)
         for source in (directory / "evaluation.json", checkpoint.parent / "laptop_io.json",
                        checkpoint.parent / "config.yaml"):
             shutil.copy2(source, stage / source.name)
         index = dict(task=task, checkpoint_iteration=iteration, checkpoint_sha256=report["checkpoint_sha256"],
-                     evaluation_cases=len(report["episodes"]), native_videos=len(selected) + len(remaining),
+                     evaluation_cases=len(report["episodes"]), native_videos=len(videos),
                      local_videos=videos, selection="Median final angle by asset and outcome, balanced across groups")
+        if task == "close_only":
+            index["server_render_target"] = len(report["episodes"])
         (stage / "index.json").write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
         hashes = "".join(f"{digest(file)}  {file.name}\n" for file in sorted(stage.iterdir()))
         (stage / "SHA256SUMS").write_text(hashes)
         stage.replace(destination)
+    print(f"Ready for transfer: {destination}", flush=True)
+
+
+def export(directory, checkpoint, task, iteration, day, usd_dir, gpu=None):
+    report = read_evaluation(directory, checkpoint, task, iteration)
+    selected = representative_cases(report["episodes"], count=10)
+    native_dir = directory / "native"
+    native_dir.mkdir(exist_ok=True)
+    stamp = f"{day:%Y%m%d}_{'桌前合盖' if task == 'close_only' else '走路合盖'}-新版奖励-BC2000第{iteration:04d}次"
+
+    def render(episode):
+        stem = f"{stamp}-{episode['asset']}-{episode['case']:03d}_v01"
+        return render_episode(directory, episode, native_dir, stem, usd_dir, gpu)
+
+    publish_selected(directory, checkpoint, report, task, iteration, selected, render)
+    if task != "close_only":
+        return
+
+    # A failed clip must not stop the remaining server renders or withhold the local selection.
+    failed = []
+    movies = []
+    for episode in report["episodes"]:
+        try:
+            movie, metadata = render(episode)
+            movies.append(dict(video=movie.name, metadata=metadata.name))
+        except (subprocess.SubprocessError, OSError, ValueError) as error:
+            print(f"Could not render {episode['trace']}: {error}", flush=True)
+            failed.append(episode["trace"])
+    if failed:
+        raise RuntimeError(f"Rendering still incomplete for {', '.join(failed)}")
+    with TemporaryDirectory(prefix=".inventory-", dir=native_dir) as workspace:
+        inventory = Path(workspace) / "render_complete.json"
+        inventory.write_text(json.dumps(dict(checkpoint_sha256=report["checkpoint_sha256"], videos=movies),
+                                        indent=2, ensure_ascii=False) + "\n")
+        inventory.replace(native_dir / inventory.name)
 
 
 def main():
@@ -137,8 +163,9 @@ def main():
     parser.add_argument("--iteration", type=int, required=True)
     parser.add_argument("--date", type=date.fromisoformat, required=True)
     parser.add_argument("--usd-dir", type=Path, required=True)
+    parser.add_argument("--render-gpu", type=int, help="Isaac Sim Vulkan GPU index")
     args = parser.parse_args()
-    export(args.directory, args.checkpoint, args.task, args.iteration, args.date, args.usd_dir)
+    export(args.directory, args.checkpoint, args.task, args.iteration, args.date, args.usd_dir, args.render_gpu)
 
 
 if __name__ == "__main__":
