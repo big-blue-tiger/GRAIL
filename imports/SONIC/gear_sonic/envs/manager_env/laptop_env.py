@@ -18,7 +18,7 @@ from gear_sonic.envs.manager_env.laptop_task import (
     CLOSE_HOLD_S, FRONT_HEADING_TOLERANCE_DEG, FRONT_LATERAL_TOLERANCE_M, OPEN_FINGER_TRAVEL_GRACE_S,
     WITHDRAWAL_GRACE_S,
     LaptopCommandCfg, TIP_LINKS, laptop_state, reference_quality_reward, single_stroke_tempo_penalty,
-    single_stroke_tracking_reward, task_done, task_reward, teacher_obs,
+    single_stroke_tracking_reward, task_done, task_reward, teacher_obs, walk_to_station_reward,
 )
 from gear_sonic.utils.laptop_fingers import MIN_OPEN_FINGER_TOLERANCE_RAD, OPEN_FINGER_TOLERANCE_FRACTION
 from gear_sonic.envs.manager_env.mdp.micro_step_reward import MicroStepPenalty
@@ -59,6 +59,11 @@ class LaptopRewards:
 class LaptopPoseCompletionRewards(LaptopRewards):
     body_tracking = RewardTermCfg(func=single_stroke_tracking_reward, weight=1.)
     excess_closing_speed = RewardTermCfg(func=single_stroke_tempo_penalty, weight=-1.)
+
+
+@configclass
+class LaptopWalkingPoseCompletionRewards(LaptopPoseCompletionRewards):
+    walk_to_station = RewardTermCfg(func=walk_to_station_reward, weight=1.)
 
 
 @configclass
@@ -146,6 +151,8 @@ class LaptopEnvCfg(ModularTrackingEnvCfg):
         tracking_gait = False
         if config.get("laptop_pose_completion_reward", False):
             reward_class = "LaptopPoseCompletionRewards"
+            if config["laptop_mode"] == "walk_close" and not config["laptop_independent"]:
+                reward_class = "LaptopWalkingPoseCompletionRewards"
         elif config.get("laptop_reference_rewards", False) and not config["laptop_independent"]:
             tracking_gait = config["laptop_mode"] == "walk_close" and config.get("laptop_walk_gait_rewards", False)
             reward_class = "LaptopWalkingRewards" if tracking_gait else "LaptopReferenceRewards"

@@ -1103,6 +1103,22 @@ def laptop_state(env):
                       l.joint_pos, l.joint_vel, quat_apply_inverse(quat, task.grasp_w-hand)], -1)
 
 
+def walk_to_station_reward(env):
+    """Track a distance-dependent approach velocity before the robot reaches the station."""
+    t = env.command_manager.get_term("motion")
+    t.measure()
+    robot = t.robot.data
+    station = t.start_base[:, :2] + t.hinge[:, :2] + t.stance_offset
+    direction = station - robot.root_pos_w[:, :2]
+    distance = direction.norm(dim=-1).clamp_min(.01)
+    target_speed = ((distance - .12) * 1.2).clamp(0., .49)
+    target_xy = direction * (target_speed / distance)[:, None]
+    actual_xy = robot.root_lin_vel_w[:, :2]
+    walking = ~t.ever_grasped & ~t.near & t.standing & t.supported & ~t.used_left
+    return 2. * (walk_velocity_score(actual_xy, target_xy, walking)
+                 - walking * walk_overspeed_cost(actual_xy, target_xy))
+
+
 def task_reward(env):
     t = env.command_manager.get_term("motion")
     t.measure()
@@ -1215,18 +1231,7 @@ def task_reward(env):
             joint_velocity = t.robot.data.joint_vel[:, t.manipulation_arm_joint_ids]
             arm_speed_penalty = (t.manipulation_arm_speed_weight * manipulating
                                  * manipulation_arm_speed_cost(joint_velocity))
-        walk_pace = 0.
-        if t.mode == "walk_close":
-            root = t.robot.data.root_pos_w[:, :2]
-            station = t.start_base[:, :2] + t.hinge[:, :2] + t.stance_offset
-            direction = station - root
-            norm = direction.norm(dim=-1).clamp_min(.01)
-            target = ((norm - .12) * 1.2).clamp(0., .49)
-            target_xy = direction * (target / norm)[:, None]
-            actual_xy = t.robot.data.root_lin_vel_w[:, :2]
-            walking = pregrasp & ~t.near & valid
-            walk_pace = 2. * walk_velocity_score(actual_xy, target_xy, walking)
-            walk_pace -= 2. * walking * walk_overspeed_cost(actual_xy, target_xy)
+        walk_pace = walk_to_station_reward(env) if t.mode == "walk_close" else 0.
         return (pregrasp * approach + pregrasp_progress + pinch_bonus + walk_pace
                 + .6 * (t.pinch & ~near_closed) + retreating * hand_clear
                 + (40. * t.progress + 6. * t.new_held_close + 2. * air_open) / env.step_dt
