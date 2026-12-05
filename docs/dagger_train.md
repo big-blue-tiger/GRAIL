@@ -327,10 +327,8 @@ python gear_sonic/eval_agent_trl.py \
   rsync -aP \
   --no-owner --no-group \
   -e "ssh -p 9980 -o ServerAliveInterval=60 -o ServerAliveCountMax=10" \
-    yuguanchao@zz.irmv.top:/home/yuguanchao/data0/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1119robocasa_carry_table-randomized-20261119_081005/config.yaml \
+    yuguanchao@zz.irmv.top:/home/yuguanchao/data0/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1119robocasa_carry_table-randomized-20261119_081005/ \
   /home/tide/robot/GRAIL/imports/SONIC/logs_rl/GRAB_Tracking/1119robocasa_carry_table-randomized-20261119_081005/
-logs_rl/GRAB_Tracking/1119robocasa_carry_table-randomized-20261119_081005
-sftp://yuguanchao@zz.irmv.top:9980/home/yuguanchao/data0/GRAIL/outputs/1109robocasa_carry_table-9000
 
 ```
 
